@@ -1,0 +1,78 @@
+name: Tests
+
+on:
+  push:
+    branches: ["**"]
+    paths:
+      - "src/**"
+      - "ui/**"
+      - "tests/**"
+      - "resources/**"
+      - "cmake/**"
+      - "packaging/**"
+      - "docker/**"
+      - "build.sh"
+      - "CMakeLists.txt"
+      - "CMakePresets.json"
+      - ".github/workflows/tests.yml"
+  pull_request:
+    paths:
+      - "src/**"
+      - "ui/**"
+      - "tests/**"
+      - "resources/**"
+      - "cmake/**"
+      - "packaging/**"
+      - "docker/**"
+      - "build.sh"
+      - "CMakeLists.txt"
+      - "CMakePresets.json"
+      - ".github/workflows/tests.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  QT_VERSION: "6.8.3"
+
+jobs:
+  linux:
+    name: Linux (Docker, Ubuntu 26.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test
+        env:
+          CTEST_ARGS: --output-junit test-results.xml
+        run: ./build.sh --docker --werror
+      - name: Test report
+        if: always()
+        uses: mikepenz/action-junit-report@v5
+        with:
+          report_paths: build/test-results.xml
+          check_name: Linux test results
+  windows:
+    name: Windows (MSVC)
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          cache: true
+      - name: Configure
+        run: cmake --preset windows-release
+      - name: Build
+        run: cmake --build --preset windows-release --parallel
+      - name: Test
+        run: ctest --preset windows-release --output-junit "${{ github.workspace }}/build/windows-release/test-results.xml"
+      - name: Test report
+        if: always()
+        uses: mikepenz/action-junit-report@v5
+        with:
+          report_paths: build/windows-release/test-results.xml
+          check_name: Windows test results

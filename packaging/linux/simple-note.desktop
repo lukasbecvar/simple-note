@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Simple Note
+GenericName=Notes
+Comment=Minimalist Markdown notes
+Exec=simple-note %F
+Icon=simple-note
+Terminal=false
+Categories=Office;Utility;TextEditor;
+Keywords=notes;markdown;writing;
+MimeType=text/markdown;text/x-markdown;
+StartupWMClass=simple-note

@@ -1,0 +1,58 @@
+name: Distribute release debian
+
+on:
+  release:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version (e.g. 1.0.0). Defaults to tag name."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build Debian package
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${VERSION#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Build, test and package (DEB)
+        run: ./package.sh --docker -p DEB --werror --version "${{ steps.version.outputs.version }}"
+      - name: Validate package
+        run: |
+          set -euo pipefail
+          ls -la dist
+          test -n "$(find dist -maxdepth 1 -name '*.deb' -print -quit)"
+          dpkg-deb --info dist/*.deb
+          dpkg-deb --contents dist/*.deb
+          cd dist && for f in *.deb; do sha256sum "$f" > "$f.sha256"; done
+      - name: Upload DEB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple-note-deb
+          path: |
+            dist/*.deb
+            dist/*.deb.sha256
+          if-no-files-found: error
+      - name: Attach package to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: |
+            dist/*.deb
+            dist/*.deb.sha256

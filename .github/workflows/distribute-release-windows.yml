@@ -1,0 +1,79 @@
+name: Distribute release windows
+
+on:
+  release:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version (e.g. 1.0.0). Defaults to tag name."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  QT_VERSION: "6.8.3"
+
+jobs:
+  package:
+    name: Build Windows ZIP
+    runs-on: windows-2022
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${VERSION#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: ${{ env.QT_VERSION }}
+          arch: win64_msvc2022_64
+          cache: true
+      - name: Configure
+        run: cmake --preset windows-release -DSIMPLENOTE_VERSION=${{ steps.version.outputs.version }}
+      - name: Build
+        run: cmake --build --preset windows-release --parallel
+      - name: Test
+        run: ctest --preset windows-release
+      - name: Package (ZIP)
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $dist = "dist/SimpleNote"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          Copy-Item build/windows-release/src/Release/simple-note.exe $dist/
+          windeployqt --release --qmldir ui --no-translations --no-opengl-sw "$dist/simple-note.exe"
+          # Visual C++ runtime, so no separate installer is needed.
+          Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*.dll" $dist/
+          $zip = "dist/SimpleNote-$env:VERSION-windows-x86_64.zip"
+          Compress-Archive -Path "$dist/*" -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $(Split-Path $zip -Leaf)" | Out-File -Encoding ascii "$zip.sha256"
+      - name: Upload ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple-note-windows
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error
+      - name: Attach ZIP to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: |
+            dist/*.zip
+            dist/*.zip.sha256

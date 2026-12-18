@@ -1,0 +1,18 @@
+# build
+/build/
+/build-*/
+/dist/
+/out/
+/.cache/
+/CMakeUserPresets.json
+compile_commands.json
+
+# ide
+/.vscode/
+/.idea/
+*.user
+/*.swp
+
+# os
+.DS_Store
+Thumbs.db
