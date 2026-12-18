@@ -21,7 +21,7 @@ Your notes stay as plain `.md` files in a folder you choose: no account, no clou
 | Files from elsewhere | Open any `.md` / `.txt` file (Ctrl+O, drag and drop onto the window, or `simple-note file.md`). It is listed under "Other files" below your notes and edited where it is, never copied into the notes folder. "Remove from list" leaves the file untouched. |
 | Plain text | `.txt` notes are listed too and edited as plain text, saved exactly as typed (Ctrl+Alt+N or "New text file"). Renaming a note to `name.txt` or `name.md` switches its type. |
 | Preservation | Constructs the editor does not edit (tables, HTML, footnotes, images, link definitions) are kept verbatim. A note is only rewritten after you change it. Line endings (LF/CRLF) and a UTF-8 BOM are preserved. |
-| Window | Custom title bar and frame, resizable sidebar, dark theme, custom context menus drawn inside the window |
+| Window | Custom title bar and frame, resizable sidebar, dark theme, custom context menus drawn inside the window, interface size from 90 % to 175 % (Settings) |
 
 ### Keyboard shortcuts
 | Shortcut | Action |
