@@ -33,7 +33,7 @@ Item {
     signal reorderFinished()
 
     width: ListView.view ? ListView.view.width : 200
-    height: collapsed ? 0 : subtitle.length > 0 ? 42 : Theme.rowHeight
+    height: collapsed ? 0 : subtitle.length > 0 ? 44 : Theme.rowHeight
     visible: !collapsed
 
     Rectangle {
@@ -63,32 +63,33 @@ Item {
     Row {
         id: content
         anchors.verticalCenter: parent.verticalCenter
-        x: 14 + row.depth * 14
+        x: 12 + row.depth * 16
         width: parent.width - x - (row.isFolder ? 12 : 34)
         spacing: 5
 
         Item {
-            width: 14
-            height: 14
+            objectName: row.isFolder ? "folderChevron" : ""
+            width: 16
+            height: 16
             anchors.verticalCenter: parent.verticalCenter
             Icon {
                 anchors.centerIn: parent
                 visible: row.isFolder
                 name: row.expanded ? "chevronDown" : "chevronRight"
-                size: 13
-                color: Theme.textMuted
+                size: 16
+                color: mouse.containsMouse ? Theme.text : Theme.textSecondary
             }
         }
 
         Icon {
             anchors.verticalCenter: parent.verticalCenter
             name: row.isFolder ? (row.expanded ? "folderOpen" : "folder") : row.external ? "noteOpen" : "note"
-            size: 15
+            size: 16
             color: row.current ? Theme.accent : row.isFolder ? "#b59a6e" : Theme.textSecondary
         }
 
         Item {
-            width: content.width - 14 - 15 - 2 * content.spacing
+            width: content.width - 16 - 16 - 2 * content.spacing
             height: row.height
             anchors.verticalCenter: parent.verticalCenter
 

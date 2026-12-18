@@ -109,13 +109,13 @@ Rectangle {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.topMargin: 10
+        anchors.topMargin: 8
         spacing: 8
 
         RowLayout {
             Layout.fillWidth: true
             Layout.leftMargin: 16
-            Layout.rightMargin: 10
+            Layout.rightMargin: 8
             spacing: 2
 
             Text {
@@ -128,18 +128,27 @@ Rectangle {
                 Layout.fillWidth: true
             }
             IconButton {
+                implicitWidth: 32
+                implicitHeight: 32
+                iconSize: 19
                 iconName: "notePlus"
                 tooltip: qsTr("New note") + "  (Ctrl+N)"
                 onClicked: sidebar.createNote("")
             }
             IconButton {
+                implicitWidth: 32
+                implicitHeight: 32
+                iconSize: 19
                 iconName: "folderPlus"
                 tooltip: qsTr("New folder") + "  (Ctrl+Shift+N)"
                 onClicked: sidebar.createFolder("")
             }
             IconButton {
                 objectName: "importButton"
-                iconName: "noteOpen"
+                implicitWidth: 32
+                implicitHeight: 32
+                iconSize: 19
+                iconName: "import"
                 tooltip: qsTr("Open a file from elsewhere") + "  (Ctrl+O)"
                 onClicked: sidebar.importRequested()
             }
@@ -460,7 +469,7 @@ Rectangle {
         }
         StyledMenuItem {
             text: qsTr("Open file…")
-            iconName: "noteOpen"
+            iconName: "import"
             shortcutText: "Ctrl+O"
             onTriggered: sidebar.importRequested()
         }

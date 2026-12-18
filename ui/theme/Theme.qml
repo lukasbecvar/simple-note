@@ -21,15 +21,15 @@ QtObject {
     readonly property color codeBackground: "#262626"
     readonly property color quoteBar: "#4a4136"
     readonly property string fontFamily: Qt.application.font.family
-    readonly property int fontSize: 13
-    readonly property int fontSizeSmall: 12
+    readonly property int fontSize: 14
+    readonly property int fontSizeSmall: 13
     readonly property int fontSizeTitle: 26
-    readonly property int editorFontSize: 15
+    readonly property int editorFontSize: 16
     readonly property int titleBarHeight: 38
     readonly property int statusBarHeight: 26
     readonly property int radius: 6
     readonly property int radiusSmall: 4
-    readonly property int rowHeight: 28
+    readonly property int rowHeight: 30
     readonly property int editorMaxWidth: 1140
     readonly property int fast: 90
     readonly property int normal: 150
