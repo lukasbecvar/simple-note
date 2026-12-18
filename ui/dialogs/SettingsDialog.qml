@@ -7,7 +7,10 @@ AppDialog {
     id: dialog
     signal changeFolder()
     title: qsTr("Settings")
-    width: 600
+    width: 640
+    // scale the running window was started with, a new one applies after a restart
+    property real appliedScale: 1
+    Component.onCompleted: appliedScale = AppSettings.uiScale
 
     component SectionTitle: Text {
         color: Theme.textSecondary
@@ -111,6 +114,54 @@ AppDialog {
 
         SectionTitle {
             Layout.topMargin: 22
+            text: qsTr("INTERFACE SIZE")
+        }
+        RowLayout {
+            Layout.topMargin: 8
+            Layout.fillWidth: true
+            spacing: 6
+            Repeater {
+                model: [0.9, 1.0, 1.1, 1.25, 1.5, 1.75]
+                AppButton {
+                    required property real modelData
+                    objectName: "uiScale_" + Math.round(modelData * 100)
+                    implicitWidth: 64
+                    implicitHeight: 28
+                    text: Math.round(modelData * 100) + " %"
+                    kind: Math.abs(AppSettings.uiScale - modelData) < 0.001 ? "primary" : "secondary"
+                    onClicked: AppSettings.uiScale = modelData
+                }
+            }
+            Item { Layout.fillWidth: true }
+        }
+        RowLayout {
+            Layout.topMargin: 8
+            Layout.fillWidth: true
+            visible: Math.abs(AppSettings.uiScale - dialog.appliedScale) > 0.001
+            spacing: 8
+            Text {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                text: qsTr("The new size is used after a restart.")
+                color: Theme.textMuted
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontSizeSmall
+            }
+            AppButton {
+                objectName: "restartButton"
+                text: qsTr("Restart now")
+                kind: "primary"
+                implicitHeight: 28
+                onClicked: {
+                    dialog.close()
+                    App.requestRestart()
+                    Window.window.close()
+                }
+            }
+        }
+
+        SectionTitle {
+            Layout.topMargin: 22
             text: qsTr("KEYBOARD SHORTCUTS")
         }
         GridLayout {
@@ -138,7 +189,7 @@ AppDialog {
             ShortcutRow { keys: "Ctrl+Click"; action: qsTr("Open link") }
             ShortcutRow { keys: "Ctrl+O"; action: qsTr("Open file") }
             ShortcutRow { keys: "Ctrl+Shift+P"; action: qsTr("Pin / unpin note") }
-            ShortcutRow { keys: "Double click"; action: qsTr("New note (empty sidebar area)") }
+            ShortcutRow { keys: "Double click"; action: qsTr("New note (empty area)") }
         }
 
         Rectangle {

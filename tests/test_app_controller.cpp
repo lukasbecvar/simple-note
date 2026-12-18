@@ -328,3 +328,21 @@ TEST_CASE("Pinned notes keep a custom order", "[app]")
 	model->setFilter(QStringLiteral("Untitled"));
 	CHECK(model->pinnedCount() == 0);
 }
+
+TEST_CASE("The interface scale is stored and kept in range", "[app]")
+{
+	QTemporaryDir dir;
+	const QString ini = dir.filePath(QStringLiteral("settings.ini"));
+	{
+		Settings settings(ini, nullptr);
+		CHECK(settings.uiScale() == 1.0);
+		settings.setUiScale(1.25);
+	}
+	Settings settings(ini, nullptr);
+	CHECK(settings.uiScale() == 1.25);
+	settings.setUiScale(5.0);
+	CHECK(settings.uiScale() == 2.0);
+	settings.setUiScale(0.1);
+	CHECK(settings.uiScale() == 0.8);
+	CHECK(Settings::clampUiScale(0.0) == 1.0);
+}

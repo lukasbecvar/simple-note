@@ -13,6 +13,7 @@ namespace sn
 			Q_OBJECT
 			Q_PROPERTY(QString notesDirectory READ notesDirectory WRITE setNotesDirectory NOTIFY notesDirectoryChanged)
 			Q_PROPERTY(int sidebarWidth READ sidebarWidth WRITE setSidebarWidth NOTIFY sidebarWidthChanged)
+			Q_PROPERTY(double uiScale READ uiScale WRITE setUiScale NOTIFY uiScaleChanged)
 
 		public:
 			explicit Settings(QObject *parent = nullptr);
@@ -21,6 +22,9 @@ namespace sn
 			void setNotesDirectory(const QString &path);
 			int sidebarWidth() const;
 			void setSidebarWidth(int width);
+			double uiScale() const;
+			void setUiScale(double scale);
+			static double clampUiScale(double scale);
 			QString lastOpenedNote() const;
 			void setLastOpenedNote(const QString &path);
 			QByteArray windowGeometry() const;
@@ -38,6 +42,7 @@ namespace sn
 		signals:
 			void notesDirectoryChanged();
 			void sidebarWidthChanged();
+			void uiScaleChanged();
 
 		private:
 			QSettings m_settings;

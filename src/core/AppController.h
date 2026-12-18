@@ -93,6 +93,8 @@ namespace sn
 			Q_INVOKABLE void keepMine();
 			Q_INVOKABLE void loadTheirs();
 			Q_INVOKABLE void shutdown();
+			Q_INVOKABLE void requestRestart() { m_restartRequested = true; }
+			bool restartRequested() const { return m_restartRequested; }
 			void setAutosaveDelay(int ms) { m_saveTimer.setInterval(ms); }
 
 		signals:
@@ -132,6 +134,7 @@ namespace sn
 			QStringList m_pinned;
 			bool m_dirty = false;
 			bool m_loading = false;
+			bool m_restartRequested = false;
 			std::uint64_t m_diskHash = 0;
 			QString m_savedMarkdown;
 			bool m_bom = false;

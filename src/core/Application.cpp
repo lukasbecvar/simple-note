@@ -7,6 +7,7 @@
 #include <QFont>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QProcess>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -24,12 +25,58 @@ namespace sn
 		qmlRegisterUncreatableType<NoteTreeModel>("SimpleNote.Core", 1, 0, "NoteTreeModel", QStringLiteral("Use App.notes"));
 	}
 
+	namespace
+	{
+		QString configFileArgument(int argc, char *argv[])
+		{
+			const QByteArray option("--config");
+			for (int i = 1; i < argc; ++i)
+			{
+				const QByteArray arg(argv[i]);
+				if (arg == option && i + 1 < argc)
+				{
+					return QString::fromLocal8Bit(argv[i + 1]);
+				}
+				if (arg.startsWith(option + '='))
+				{
+					return QString::fromLocal8Bit(arg.mid(option.size() + 1));
+				}
+			}
+			return {};
+		}
+
+		void applyUiScale(int argc, char *argv[])
+		{
+			const QString config = configFileArgument(argc, argv);
+			const double scale = config.isEmpty() ? Settings().uiScale() : Settings(config, nullptr).uiScale();
+			if (qFuzzyCompare(scale, 1.0))
+			{
+				return;
+			}
+			bool ok = false;
+			const double inherited = qEnvironmentVariable("QT_SCALE_FACTOR").toDouble(&ok);
+			const double factor = ok && inherited > 0.0 ? inherited * scale : scale;
+			qputenv("QT_SCALE_FACTOR", QByteArray::number(factor));
+		}
+
+		void restart()
+		{
+			const QString appImage = qEnvironmentVariable("APPIMAGE");
+			const QString program = appImage.isEmpty() ? QCoreApplication::applicationFilePath() : appImage;
+			if (!QProcess::startDetached(program, QCoreApplication::arguments().mid(1)))
+			{
+				qWarning("Could not restart %s", qPrintable(program));
+			}
+		}
+	}
+
 	int Application::run(int argc, char *argv[])
 	{
-		QGuiApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
-		QGuiApplication app(argc, argv);
 		QGuiApplication::setOrganizationName(QStringLiteral("SimpleNote"));
 		QGuiApplication::setApplicationName(QStringLiteral("SimpleNote"));
+		applyUiScale(argc, argv);
+		QGuiApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
+		QGuiApplication app(argc, argv);
 		QGuiApplication::setApplicationDisplayName(QStringLiteral("Simple Note"));
 		QGuiApplication::setApplicationVersion(QStringLiteral(SIMPLENOTE_VERSION));
 		QGuiApplication::setDesktopFileName(QStringLiteral("simple-note"));
@@ -91,6 +138,11 @@ namespace sn
 				}
 			);
 		}
-		return app.exec();
+		const int result = app.exec();
+		if (result == 0 && controller.restartRequested())
+		{
+			restart();
+		}
+		return result;
 	}
 }

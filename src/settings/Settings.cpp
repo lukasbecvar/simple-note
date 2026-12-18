@@ -1,4 +1,5 @@
 #include "settings/Settings.h"
+#include <algorithm>
 
 namespace sn
 {
@@ -11,6 +12,9 @@ namespace sn
 		constexpr auto kPinnedNotes = "notes/pinned";
 		constexpr auto kSidebarWidth = "ui/sidebarWidth";
 		constexpr auto kWindowGeometry = "ui/windowGeometry";
+		constexpr auto kUiScale = "ui/scale";
+		constexpr double kMinUiScale = 0.8;
+		constexpr double kMaxUiScale = 2.0;
 	}
 
 	Settings::Settings(QObject *parent): QObject(parent) {}
@@ -47,6 +51,32 @@ namespace sn
 		}
 		m_settings.setValue(kSidebarWidth, width);
 		emit sidebarWidthChanged();
+	}
+
+	double Settings::clampUiScale(double scale)
+	{
+		if (!(scale > 0.0))
+		{
+			return 1.0;
+		}
+		return std::clamp(scale, kMinUiScale, kMaxUiScale);
+	}
+
+	double Settings::uiScale() const
+	{
+		return clampUiScale(m_settings.value(kUiScale, 1.0).toDouble());
+	}
+
+	void Settings::setUiScale(double scale)
+	{
+		const double value = clampUiScale(scale);
+		if (qFuzzyCompare(value, uiScale()))
+		{
+			return;
+		}
+		m_settings.setValue(kUiScale, value);
+		m_settings.sync();
+		emit uiScaleChanged();
 	}
 
 	QString Settings::lastOpenedNote() const
