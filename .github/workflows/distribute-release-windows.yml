@@ -41,7 +41,11 @@ jobs:
           arch: win64_msvc2022_64
           cache: true
       - name: Configure
-        run: cmake --preset windows-release -DSIMPLENOTE_VERSION=${{ steps.version.outputs.version }}
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        # quoted: PowerShell splits an unquoted -DNAME=1.0.0 at the first dot
+        run: cmake --preset windows-release "-DSIMPLENOTE_VERSION=$env:VERSION"
       - name: Build
         run: cmake --build --preset windows-release --parallel
       - name: Test
