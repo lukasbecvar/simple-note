@@ -226,7 +226,12 @@ Rectangle {
             contentWidth: width
             contentHeight: Math.max(height, editor.y + editor.height + height * 0.35)
             boundsBehavior: Flickable.StopAtBounds
-            ScrollBar.vertical: AppScrollBar {}
+            ScrollBar.vertical: AppScrollBar {
+                objectName: "editorScrollBar"
+                // show the bar only when the text itself is longer than the view, not the extra space below it
+                persistent: editor.y + editor.height > flick.height
+                policy: persistent ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
+            }
             WheelScroller { flickable: flick }
 
             function ensureVisible(r) {
