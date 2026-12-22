@@ -9,6 +9,7 @@
 #include <QTextDocument>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <functional>
 
 using namespace sn;
 using editor::EditorController;
@@ -303,4 +304,93 @@ TEST_CASE("Decorations and word count", "[editor]")
 	CHECK(types.contains(QStringLiteral("code")));
 	CHECK(types.contains(QStringLiteral("task")));
 	CHECK(f.editor.wordCount() == 4);
+}
+
+TEST_CASE("Undo and redo keep the cursor where the edit was made", "[editor]")
+{
+	struct Step
+	{
+		const char *name;
+		const char *block;
+		std::function<void(Fixture &)> run;
+	};
+
+	using Style = EditorController::InlineStyle;
+	using List = EditorController::ListType;
+	// the caret is at the end of the selection
+	auto selectThree = [](Fixture &f)
+	{
+		if (f.editor.blockStartAt(f.cursorPos) == f.cursorPos)
+		{
+			f.cursorPos += 3;
+		}
+		f.select(f.cursorPos - 3, f.cursorPos);
+	};
+	const std::vector<Step> steps{
+		{"heading", "target text", [](Fixture &f) { f.editor.setHeading(2); }},
+		{"bullet list", "target text", [](Fixture &f) { f.editor.toggleList(static_cast<int>(List::BulletList)); }},
+		{"quote", "target text", [](Fixture &f) { f.editor.toggleQuote(); }},
+		{"code block", "target text", [](Fixture &f) { f.editor.toggleCodeBlock(); }},
+		{"separator", "target text", [](Fixture &f) { f.editor.insertRule(); }},
+		{"link", "target text", [](Fixture &f) { f.editor.setLink(QStringLiteral("example.com"), QStringLiteral("x")); }},
+		{"bold", "target text", [&](Fixture &f) { selectThree(f); f.editor.toggleStyle(static_cast<int>(Style::Bold)); }},
+		{"clear formatting", "strong", [&](Fixture &f) { selectThree(f); f.editor.clearFormatting(); }},
+		{"indent", "middle two", [](Fixture &f) { f.editor.indent(); }},
+		{"outdent", "middle two", [](Fixture &f) { f.editor.outdent(); }},
+		{"return in a list", "middle two", [](Fixture &f) { REQUIRE(f.editor.handleReturn(false)); }},
+		{"backspace in a list", "middle two", [](Fixture &f) { f.cursorPos = f.editor.blockStartAt(f.cursorPos); f.cursorAt(f.cursorPos); REQUIRE(f.editor.handleBackspace()); }},
+		{"normalize after paste", "strong", [](Fixture &f) { f.editor.normalizeRange(f.cursorPos, f.cursorPos); }},
+		{"check a task", "task", [](Fixture &f) { REQUIRE(f.editor.toggleTaskAt(f.cursorPos)); }},
+	};
+	const bool atStart = GENERATE(false, true);
+	for (const Step &step : steps)
+	{
+		CAPTURE(step.name, atStart);
+		Fixture f("start\n\n- first one\n- first two\n\ntarget text\n\n**strong**\n\n- [ ] task\n\nbetween\n\n- middle one\n- middle two\n\nmore\n\n1. last one\n2. last two\n\nend\n");
+		const std::string before = f.markdown();
+		QTextCursor const found = f.doc.find(QString::fromLatin1(step.block));
+		REQUIRE_FALSE(found.isNull());
+		f.cursorPos = atStart ? found.selectionStart() : found.position();
+		f.cursorAt(f.cursorPos);
+		step.run(f);
+		const std::string after = f.markdown();
+		if (!f.doc.isUndoAvailable())
+		{
+			continue; // nothing changed, nothing to undo
+		}
+		QTextCursor cursor(&f.doc);
+		f.doc.undo(&cursor);
+		CHECK(f.markdown() == before);
+		CHECK(cursor.position() == f.cursorPos);
+		f.doc.redo(&cursor);
+		CHECK(f.markdown() == after);
+		// a new separator puts the caret after it, at most the line and two separators away
+		CHECK(std::abs(cursor.position() - f.cursorPos) <= 13);
+	}
+}
+
+TEST_CASE("Undoing a markdown shortcut keeps the cursor in its line", "[editor]")
+{
+	Fixture f("- first\n\ntarget\n\n- last\n\nend\n");
+	f.cursorPos = f.doc.find(QStringLiteral("target")).selectionStart();
+	const int start = f.cursorPos;
+	f.type(QStringLiteral("# "));
+	CHECK(f.markdown() == "- first\n\n# target\n\n- last\n\nend\n");
+	QTextCursor cursor(&f.doc);
+	f.doc.undo(&cursor);
+	CHECK(cursor.position() == start + 2);
+}
+
+TEST_CASE("Undoing return on an empty list item keeps the cursor there", "[editor]")
+{
+	Fixture f("- one\n- two\n\nafter\n\n- last\n");
+	f.cursorPos = f.doc.find(QStringLiteral("two")).position();
+	f.cursorAt(f.cursorPos);
+	REQUIRE(f.editor.handleReturn(false));
+	const int empty = ++f.cursorPos;
+	f.cursorAt(empty);
+	REQUIRE(f.editor.handleReturn(false));
+	QTextCursor cursor(&f.doc);
+	f.doc.undo(&cursor);
+	CHECK(cursor.position() == empty);
 }

@@ -462,7 +462,11 @@ namespace sn::editor
 				const bool reusable = current && current->item(0) == block && current->format().style() == wantedFormat.style() && current->format().indent() == wantedFormat.indent();
 				if (reusable)
 				{
-					current->setFormat(wantedFormat);
+					// an unneeded change ends up in the undo history and drags the cursor to this list
+					if (current->format() != wantedFormat)
+					{
+						current->setFormat(wantedFormat);
+					}
 					slot.list = current;
 				}
 				else

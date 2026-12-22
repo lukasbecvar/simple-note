@@ -42,6 +42,17 @@ namespace sn::editor
 			return info;
 		}
 
+		// qt forgets a caret at the start of the changed line and undo lands on the next one, a text edit there is remembered
+		void pinCaret(QTextCursor cursor)
+		{
+			if (!cursor.atBlockStart())
+			{
+				return;
+			}
+			cursor.insertText(QStringLiteral(" "));
+			cursor.deletePreviousChar();
+		}
+
 		// marks changes as made by the controller itself
 		class Applying
 		{
@@ -193,6 +204,14 @@ namespace sn::editor
 		updateState();
 	}
 
+	// edit blocks have to start here, undo puts the cursor back where the block was opened
+	QTextCursor EditorController::caret() const
+	{
+		QTextCursor cursor(m_document);
+		cursor.setPosition(std::clamp(m_cursor, 0, m_document->characterCount() - 1));
+		return cursor;
+	}
+
 	QTextCursor EditorController::selectionCursor() const
 	{
 		QTextCursor cursor(m_document);
@@ -284,8 +303,9 @@ namespace sn::editor
 			return;
 		}
 		Applying const guard(m_applying);
-		QTextCursor edit(m_document);
+		QTextCursor edit = caret();
 		edit.beginEditBlock();
+		bool changed = false;
 		for (const QTextBlock &block : selectedBlocks())
 		{
 			BlockInfo info = blockInfo(block);
@@ -294,6 +314,11 @@ namespace sn::editor
 			if (sameInfo(before, info))
 			{
 				continue;
+			}
+			if (!changed)
+			{
+				pinCaret(edit);
+				changed = true;
 			}
 			QTextCursor cursor(block);
 			cursor.setBlockFormat(blockFormatFor(info, m_theme));
@@ -371,7 +396,7 @@ namespace sn::editor
 		}
 
 		Applying const guard(m_applying);
-		QTextCursor cursor(m_document);
+		QTextCursor cursor = caret();
 		cursor.beginEditBlock();
 		for (const Piece &piece : pieces)
 		{
@@ -404,7 +429,7 @@ namespace sn::editor
 			return;
 		}
 		Applying const guard(m_applying);
-		QTextCursor cursor(m_document);
+		QTextCursor cursor = caret();
 		cursor.beginEditBlock();
 		const int from = selection.selectionStart();
 		const int to = selection.selectionEnd();
@@ -577,8 +602,9 @@ namespace sn::editor
 		}
 
 		Applying const guard(m_applying);
-		QTextCursor cursor(m_document);
+		QTextCursor cursor = caret();
 		cursor.beginEditBlock();
+		pinCaret(cursor);
 		cursor.setPosition(blocks.first().position());
 		cursor.setPosition(blockEnd(blocks.last()), QTextCursor::KeepAnchor);
 		cursor.removeSelectedText();
@@ -606,6 +632,7 @@ namespace sn::editor
 		Applying const guard(m_applying);
 		QTextCursor cursor = selectionCursor();
 		cursor.beginEditBlock();
+		pinCaret(caret());
 		QTextBlock const block = cursor.block();
 		const BlockInfo current = blockInfo(block);
 		BlockInfo rule;
@@ -988,6 +1015,7 @@ namespace sn::editor
 				changed.listLevel = 0;
 				changed.indent = 0;
 			}
+			pinCaret(cursor);
 			cursor.setBlockFormat(blockFormatFor(changed, m_theme));
 			return done();
 		}
@@ -996,6 +1024,7 @@ namespace sn::editor
 		{
 			BlockInfo changed = info;
 			changed.quoteDepth -= 1;
+			pinCaret(cursor);
 			cursor.setBlockFormat(blockFormatFor(changed, m_theme));
 			normalizeBlock(block, m_theme);
 			return done();
@@ -1092,6 +1121,7 @@ namespace sn::editor
 		if (!sameInfo(changed, info))
 		{
 			cursor.beginEditBlock();
+			pinCaret(cursor);
 			cursor.setBlockFormat(blockFormatFor(changed, m_theme));
 			normalizeBlock(block, m_theme, &info);
 			syncLists(m_document, m_theme);
@@ -1159,8 +1189,10 @@ namespace sn::editor
 		}
 		info.task = info.task == TaskState::Checked ? TaskState::Unchecked : TaskState::Checked;
 		Applying const guard(m_applying);
-		QTextCursor cursor(block);
+		QTextCursor cursor = caret();
 		cursor.beginEditBlock();
+		pinCaret(cursor);
+		cursor.setPosition(block.position());
 		QTextBlockFormat format = block.blockFormat();
 		format.setProperty(prop::kTask, static_cast<int>(info.task));
 		cursor.setBlockFormat(format);
@@ -1203,7 +1235,7 @@ namespace sn::editor
 			return;
 		}
 		Applying const guard(m_applying);
-		QTextCursor cursor(m_document);
+		QTextCursor cursor = caret();
 		cursor.beginEditBlock();
 		const int from = m_pendingStart;
 		const int to = std::min(m_pendingEnd, m_document->characterCount() - 1);
@@ -1305,7 +1337,7 @@ namespace sn::editor
 	void EditorController::applyMarkdownShortcut(int blockPosition, int prefixLength, const BlockInfo &info, const BlockInfo &previous)
 	{
 		Applying const guard(m_applying);
-		QTextCursor cursor(m_document);
+		QTextCursor cursor = caret();
 		cursor.beginEditBlock();
 		cursor.setPosition(blockPosition);
 		cursor.setPosition(blockPosition + prefixLength, QTextCursor::KeepAnchor);
@@ -1327,10 +1359,10 @@ namespace sn::editor
 		{
 			// pasted rich text becomes plain text
 			Applying const guard(m_applying);
-			QTextCursor cursor(m_document);
+			QTextCursor cursor = caret();
+			cursor.beginEditBlock();
 			cursor.setPosition(std::clamp(from, 0, m_document->characterCount() - 1));
 			cursor.setPosition(std::clamp(to, 0, m_document->characterCount() - 1), QTextCursor::KeepAnchor);
-			cursor.beginEditBlock();
 			cursor.setBlockFormat(plainBlockFormat());
 			cursor.setCharFormat(plainCharFormat());
 			cursor.endEditBlock();
@@ -1338,8 +1370,9 @@ namespace sn::editor
 			return;
 		}
 		Applying const guard(m_applying);
-		QTextCursor cursor(m_document);
+		QTextCursor cursor = caret();
 		cursor.beginEditBlock();
+		pinCaret(cursor);
 		for (QTextBlock block = m_document->findBlock(from); block.isValid() && block.position() <= to; block = block.next())
 		{
 			const BlockInfo info = blockInfo(block);

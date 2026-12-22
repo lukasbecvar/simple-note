@@ -106,6 +106,7 @@ namespace sn::editor
 			void setPlainTextMode(bool plain);
 			QTextBlockFormat plainBlockFormat() const;
 			QTextCharFormat plainCharFormat() const;
+			QTextCursor caret() const;
 			QTextCursor selectionCursor() const;
 			QList<QTextBlock> selectedBlocks() const;
 			void modifyBlocks(const std::function<void(BlockInfo &)> &change);
