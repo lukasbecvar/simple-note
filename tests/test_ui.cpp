@@ -12,6 +12,7 @@
 #include <QTest>
 #include <QWheelEvent>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 using namespace sn;
 
@@ -519,4 +520,111 @@ TEST_CASE("Sidebar sections fold away and stay folded", "[ui]")
 	QTest::qWait(100);
 	CHECK(row(pinned)->height() > 0);
 	CHECK(ui.settings.value(QStringLiteral("collapsedSections")).toString().isEmpty());
+}
+
+TEST_CASE("Every sidebar section has a single header", "[ui]")
+{
+	QTemporaryDir const dir;
+	const QString notes = dir.filePath(QStringLiteral("notes"));
+	const QString plans = notes + QStringLiteral("/plans");
+	REQUIRE(QDir().mkpath(plans));
+	const QString first = plans + QStringLiteral("/first.md");
+	const QString outside = dir.filePath(QStringLiteral("outside.md"));
+	for (const QString &path : {first, plans + QStringLiteral("/second.md"), plans + QStringLiteral("/third.md"), notes + QStringLiteral("/alpha.md"), notes + QStringLiteral("/beta.md"), outside})
+	{
+		QFile f(path);
+		REQUIRE(f.open(QIODevice::WriteOnly));
+		f.write("text\n");
+	}
+	const QString ini = dir.filePath(QStringLiteral("s.ini"));
+	const bool external = GENERATE(true, false);
+	{
+		// the previous run of the app
+		Settings settings(ini, nullptr);
+		AppController app(&settings);
+		REQUIRE(app.chooseNotesDirectory(notes));
+		if (external)
+		{
+			app.importNote(outside);
+		}
+		else
+		{
+			app.togglePinned(notes + QStringLiteral("/beta.md"));
+		}
+		app.openNote(first);
+		app.shutdown();
+	}
+
+	Settings settings(ini, nullptr);
+	AppController app(&settings);
+	Application::registerQmlTypes(&app, &settings);
+	QQmlApplicationEngine engine;
+	engine.loadFromModule("SimpleNote", "Main");
+	REQUIRE_FALSE(engine.rootObjects().isEmpty());
+	auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+	REQUIRE(window);
+	window->show();
+	REQUIRE(QTest::qWaitForWindowExposed(window));
+
+	auto headers = [&]
+	{
+		QTest::qWait(150);
+		int count = 0;
+		QList<QQuickItem *> items{window->contentItem()};
+		for (qsizetype i = 0; i < items.size(); ++i)
+		{
+			items += items[i]->childItems();
+			count += items[i]->isVisible() && items[i]->objectName() == QLatin1String("sectionHeader_notes") ? 1 : 0;
+		}
+		return count;
+	};
+	const auto folderRow = [&] { return app.notes()->rowOf(plans); };
+
+	CAPTURE(external);
+	REQUIRE(app.currentNotePath() == first);
+	CHECK(headers() == 1);
+	screenshot(window, external ? "ui-sections-external" : "ui-sections-pinned");
+	app.notes()->toggleExpanded(folderRow());
+	CHECK(headers() == 1);
+	app.notes()->toggleExpanded(folderRow());
+	CHECK(headers() == 1);
+	app.notes()->toggleExpanded(folderRow());
+	app.openNote(notes + QStringLiteral("/alpha.md"));
+	CHECK(headers() == 1);
+	app.openNote(first);
+	CHECK(headers() == 1);
+
+	// a new file resets the list
+	auto addNote = [&](const QString &path)
+	{
+		QFile f(path);
+		REQUIRE(f.open(QIODevice::WriteOnly));
+	};
+	addNote(notes + QStringLiteral("/gamma.md"));
+	app.refresh();
+	CHECK(headers() == 1);
+
+	// the open note is below the visible part of the list
+	for (int i = 0; i < 60; ++i)
+	{
+		addNote(plans + QStringLiteral("/many %1.md").arg(i, 2, 10, QLatin1Char('0')));
+	}
+	app.refresh();
+	app.openNote(notes + QStringLiteral("/gamma.md"));
+	app.refresh();
+	CHECK(headers() == 1);
+	QQuickItem *list = nullptr;
+	QList<QQuickItem *> items{window->contentItem()};
+	for (qsizetype i = 0; i < items.size() && !list; ++i)
+	{
+		items += items[i]->childItems();
+		list = items[i]->inherits("QQuickListView") ? items[i] : nullptr;
+	}
+	REQUIRE(list);
+	for (const int row : {20, 40, app.notes()->rowCount() - 1, 30, 0})
+	{
+		QMetaObject::invokeMethod(list, "positionViewAtIndex", Q_ARG(int, row), Q_ARG(int, 0));
+		CAPTURE(row);
+		CHECK(headers() == (row == 0 ? 1 : 0));
+	}
 }

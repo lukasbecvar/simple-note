@@ -184,13 +184,28 @@ Rectangle {
             model: App.notes
             boundsBehavior: Flickable.StopAtBounds
             keyNavigationEnabled: true
-            currentIndex: App.notes.rowOf(App.currentNotePath)
+            currentIndex: -1
+            Component.onCompleted: selectCurrentNote()
+
+            // rows have to exist before one is selected: ListView creates the current row first and gives it a section header of its own
+            function selectCurrentNote() {
+                forceLayout()
+                currentIndex = App.notes.rowOf(App.currentNotePath)
+            }
+            Connections {
+                target: App
+                function onCurrentNoteChanged() { list.selectCurrentNote() }
+            }
+            Connections {
+                target: App.notes
+                function onModelAboutToBeReset() { list.currentIndex = -1 }
+                function onModelReset() { Qt.callLater(list.selectCurrentNote) }
+            }
             highlightFollowsCurrentItem: false
             ScrollBar.vertical: AppScrollBar {}
             WheelScroller { flickable: list }
 
-            // Headers for pinned notes, files from elsewhere and the folder tree,
-            // shown only when there is more than the tree.
+            // headers for pinned notes, files from elsewhere and the folder tree, shown only when there is more than the tree
             section.property: "section"
             section.criteria: ViewSection.FullString
             section.delegate: Item {
