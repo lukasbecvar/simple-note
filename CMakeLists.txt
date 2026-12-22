@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-set(SIMPLENOTE_VERSION "1.1.0" CACHE STRING "Application version (X.Y.Z)")
+set(SIMPLENOTE_VERSION "1.1.1" CACHE STRING "Application version (X.Y.Z)")
 
 project(SimpleNote
     VERSION ${SIMPLENOTE_VERSION}
