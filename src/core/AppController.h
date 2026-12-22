@@ -99,6 +99,7 @@ namespace sn
 
 		signals:
 			void notesDirectoryChanged();
+			void aboutToLeaveNote();
 			void currentNoteChanged();
 			void saveStateChanged();
 			void externalStateChanged();

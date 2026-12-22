@@ -343,6 +343,66 @@ TEST_CASE("Double click on the empty sidebar area creates a note", "[ui]")
 	CHECK(QFileInfo(ui.app.currentNotePath()).fileName() == QStringLiteral("Untitled.md"));
 }
 
+TEST_CASE("The title follows the open note", "[ui]")
+{
+	UiFixture ui;
+	const QString welcome = ui.notes + QStringLiteral("/Welcome.md");
+	auto *title = ui.window->findChild<QQuickItem *>(QStringLiteral("noteTitle"));
+	auto *edit = ui.window->findChild<QQuickItem *>(QStringLiteral("noteTextEdit"));
+	REQUIRE(title);
+	REQUIRE(edit);
+
+	auto clickRow = [&](const QString &path)
+	{
+		for (QQuickItem *item : ui.allItems())
+		{
+			if (item->isVisible() && item->property("path").toString() == path && item->property("isFolder").isValid())
+			{
+				QTest::mouseClick(ui.window, Qt::LeftButton, Qt::NoModifier, item->mapToScene(QPointF(item->width() / 3, item->height() / 2)).toPoint());
+				QTest::qWait(100);
+				return;
+			}
+		}
+		FAIL("row not found");
+	};
+
+	QTest::keyClick(ui.window, Qt::Key_N, Qt::ControlModifier);
+	QTest::qWait(100);
+	REQUIRE(title->hasActiveFocus());
+
+	SECTION("after leaving the title unchanged")
+	{
+		edit->forceActiveFocus();
+		clickRow(welcome);
+		CHECK(title->property("text").toString() == QStringLiteral("Welcome"));
+	}
+
+	SECTION("after confirming a new name")
+	{
+		ui.type(QStringLiteral("Groceries"));
+		QTest::keyClick(ui.window, Qt::Key_Return);
+		clickRow(welcome);
+		CHECK(title->property("text").toString() == QStringLiteral("Welcome"));
+		CHECK(QFileInfo::exists(ui.notes + QStringLiteral("/Groceries.md")));
+	}
+
+	SECTION("a name still being typed goes to the note it was typed for")
+	{
+		ui.type(QStringLiteral("Groceries"));
+		clickRow(welcome);
+		CHECK(ui.app.currentNotePath() == welcome);
+		CHECK(title->property("text").toString() == QStringLiteral("Welcome"));
+		CHECK_FALSE(title->hasActiveFocus());
+		CHECK(QFileInfo::exists(ui.notes + QStringLiteral("/Groceries.md")));
+		CHECK_FALSE(QFileInfo::exists(ui.notes + QStringLiteral("/Untitled.md")));
+	}
+
+	// the other note keeps its own name
+	edit->forceActiveFocus();
+	QTest::qWait(50);
+	CHECK(QFileInfo::exists(welcome));
+}
+
 TEST_CASE("Plain text notes are edited and saved verbatim", "[ui]")
 {
 	UiFixture ui;

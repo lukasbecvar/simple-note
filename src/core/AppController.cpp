@@ -270,6 +270,7 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		// leave the current note in a safe state
 		if (!m_currentPath.isEmpty())
 		{
+			emit aboutToLeaveNote();
 			if (m_externalState != ExternalState::NoExternalChange && m_dirty)
 			{
 				saveConflictCopy();
@@ -590,6 +591,7 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		{
 			return;
 		}
+		emit aboutToLeaveNote();
 		if (m_externalState == ExternalState::ExternalConflict && m_dirty)
 		{
 			saveConflictCopy();

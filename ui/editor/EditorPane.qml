@@ -28,6 +28,13 @@ Rectangle {
 
     Connections {
         target: App
+        // clicking a note in the sidebar does not take the focus from the title
+        function onAboutToLeaveNote() {
+            if (!title.activeFocus)
+                return
+            title.commit()
+            pane.focusEditor()
+        }
         function onNoteLoaded() {
             flick.contentY = 0
             editor.textEdit.cursorPosition = 0
@@ -114,6 +121,7 @@ Rectangle {
 
                 TextInput {
                     id: title
+                    objectName: "noteTitle"
                     Layout.fillWidth: true
                     Layout.topMargin: 4
                     color: Theme.text
@@ -128,12 +136,14 @@ Rectangle {
 
                     function commit() {
                         const name = text.trim()
-                        if (name.length > 0 && name !== App.currentNoteName) {
-                            if (!App.rename(App.currentNotePath, name))
-                                text = App.currentNoteName
-                        } else {
-                            text = App.currentNoteName
-                        }
+                        if (name.length > 0 && name !== App.currentNoteName)
+                            App.rename(App.currentNotePath, name)
+                        reset()
+                    }
+
+                    // a plain assignment would stop the title from following the open note
+                    function reset() {
+                        text = Qt.binding(() => App.currentNoteName)
                     }
 
                     onEditingFinished: commit()
@@ -141,7 +151,7 @@ Rectangle {
                     Keys.onEnterPressed: pane.focusEditor()
                     Keys.onDownPressed: pane.focusEditor()
                     Keys.onEscapePressed: {
-                        text = App.currentNoteName
+                        reset()
                         pane.focusEditor()
                     }
 
