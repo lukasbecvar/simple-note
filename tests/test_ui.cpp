@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -235,12 +236,13 @@ TEST_CASE("The caret moves between lines and text is selected with the mouse", "
 	ui.text().focus();
 	editor::EditorController &editor = *ui.app.editor();
 	editor.setCursor(8);
+	const float column = ui.text().caretRect().x;
 	ui.key(Key::Down);
 	CHECK(editor.cursor() == 13);
 	// the column is kept over a short line
 	ui.key(Key::Down);
-	CHECK(editor.cursor() >= 21);
-	CHECK(editor.cursor() <= 23);
+	CHECK(editor.cursor() > 14);
+	CHECK(std::abs(ui.text().caretRect().x - column) < 8);
 	ui.key(Key::Home);
 	CHECK(editor.cursor() == 14);
 	ui.window->keyPress({.key = Key::End, .shift = true});
