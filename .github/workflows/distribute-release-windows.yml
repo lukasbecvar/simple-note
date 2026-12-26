@@ -48,7 +48,7 @@ jobs:
         run: |
           $dist = "dist/SimpleNote"
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
-          Copy-Item build/windows-release/Release/simple-note.exe $dist/
+          Copy-Item build/windows-release/src/Release/simple-note.exe $dist/
           # Visual C++ runtime, so no separate installer is needed.
           Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*.dll" $dist/
           $zip = "dist/SimpleNote-$env:VERSION-windows-x86_64.zip"
