@@ -1,6 +1,7 @@
 #include "notes/NoteManager.h"
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 #include <system_error>
 
 namespace fs = std::filesystem;

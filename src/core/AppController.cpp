@@ -6,6 +6,7 @@
 #include "platform/Trash.h"
 #include <algorithm>
 #include <filesystem>
+#include <iterator>
 #include <system_error>
 
 namespace sn

@@ -4,9 +4,11 @@
 #include "platform/Paths.h"
 #include <atomic>
 #include <filesystem>
+#include <iterator>
 #include <mutex>
 #include <system_error>
 #include <thread>
+#include <tuple>
 
 #ifndef _WIN32
 #include <cerrno>

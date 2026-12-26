@@ -4,6 +4,7 @@
 #include "markdown/MarkdownSerializer.h"
 #include <algorithm>
 #include <cctype>
+#include <iterator>
 
 namespace sn::editor
 {

@@ -14,6 +14,9 @@
 
 #ifdef _WIN32
 #include "notes/NoteFile.h"
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #include <shellapi.h>
 #endif
