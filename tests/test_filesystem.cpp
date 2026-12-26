@@ -1,17 +1,18 @@
 // note files: atomic writes, unicode names, bom and line ending handling
+#include "TemporaryFolder.h"
 #include "notes/NoteFile.h"
-#include <QTemporaryDir>
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
 
 using namespace sn::notes;
+using sn::TemporaryFolder;
 namespace fs = std::filesystem;
 
 namespace
 {
-	fs::path tempRoot(QTemporaryDir &dir)
+	fs::path tempRoot(TemporaryFolder &dir)
 	{
-		return pathFromUtf8(dir.path().toStdString());
+		return pathFromUtf8(dir.path());
 	}
 
 	std::string contentOf(const fs::path &path)
@@ -24,7 +25,7 @@ namespace
 
 TEST_CASE("Atomic write creates and replaces files", "[filesystem]")
 {
-	QTemporaryDir dir;
+	TemporaryFolder dir;
 	const fs::path file = tempRoot(dir) / "note.md";
 
 	REQUIRE(writeFileAtomic(file, "first", nullptr));
@@ -45,7 +46,7 @@ TEST_CASE("Atomic write creates and replaces files", "[filesystem]")
 
 TEST_CASE("Atomic write fails cleanly in a missing directory", "[filesystem]")
 {
-	QTemporaryDir dir;
+	TemporaryFolder dir;
 	std::string error;
 	CHECK_FALSE(writeFileAtomic(tempRoot(dir) / "missing" / "x.md", "x", &error));
 	CHECK_FALSE(error.empty());
@@ -53,7 +54,7 @@ TEST_CASE("Atomic write fails cleanly in a missing directory", "[filesystem]")
 
 TEST_CASE("Unicode file names", "[filesystem]")
 {
-	QTemporaryDir dir;
+	TemporaryFolder dir;
 	const fs::path file = tempRoot(dir) / pathFromUtf8("Poznámky – ěščř 📝.md");
 	REQUIRE(writeFileAtomic(file, "obsah", nullptr));
 	CHECK(fs::exists(file));
@@ -63,7 +64,7 @@ TEST_CASE("Unicode file names", "[filesystem]")
 
 TEST_CASE("Reading a missing file fails with a message", "[filesystem]")
 {
-	QTemporaryDir dir;
+	TemporaryFolder dir;
 	std::string content = "unchanged";
 	std::string error;
 	CHECK_FALSE(readFile(tempRoot(dir) / "nope.md", &content, &error));

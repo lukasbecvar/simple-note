@@ -1,54 +1,36 @@
 #include "core/AppController.h"
+#include "base/Log.h"
+#include "base/Text.h"
 #include "notes/NoteFile.h"
-#include <QDesktopServices>
-#include <QDir>
-#include <QFile>
-#include <QFileInfo>
-#include <QStandardPaths>
-#include <QTextDocument>
+#include "platform/Paths.h"
+#include "platform/Trash.h"
 #include <algorithm>
+#include <filesystem>
+#include <system_error>
 
 namespace sn
 {
 	namespace
 	{
-		std::filesystem::path toPath(const QString &path)
+		std::filesystem::path toPath(const std::string &path)
 		{
-			return notes::pathFromUtf8(path.toStdString());
+			return notes::pathFromUtf8(path);
 		}
 
-		QString fromPath(const std::filesystem::path &path)
+		std::string fromPath(const std::filesystem::path &path)
 		{
-			return QDir::fromNativeSeparators(QString::fromStdString(notes::pathToUtf8(path)));
+			return paths::clean(notes::pathToUtf8(path));
 		}
 
-		QString cleanPath(const QString &path)
+		bool contains(const std::vector<std::string> &list, const std::string &value)
 		{
-			if (path.isEmpty())
-			{
-				return {};
-			}
-			return QDir::cleanPath(QDir::fromNativeSeparators(QFileInfo(path).absoluteFilePath()));
+			return std::find(list.begin(), list.end(), value) != list.end();
 		}
 
-		// local path, file:// url or ~/path to a clean absolute path
-		QString resolveLocalPath(const QString &pathOrUrl)
+		std::vector<std::string> with(std::vector<std::string> list, const std::string &value)
 		{
-			QString path = pathOrUrl.trimmed();
-			if (path.startsWith(QLatin1String("file:")))
-			{
-				path = QUrl(path).toLocalFile();
-			}
-			if (path.startsWith(QLatin1String("~/")))
-			{
-				path = QDir::homePath() + path.mid(1);
-			}
-			return cleanPath(path);
-		}
-
-		bool isUnder(const QString &path, const QString &folder)
-		{
-			return path == folder || path.startsWith(folder + QLatin1Char('/'));
+			list.push_back(value);
+			return list;
 		}
 
 		const char *kWelcomeNote = R"(# Welcome to Simple Note
@@ -75,54 +57,43 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 )";
 	}
 
-	AppController::AppController(Settings *settings, QObject *parent): QObject(parent), m_settings(settings)
+	AppController::AppController(Settings *settings): m_settings(settings), m_saveTimer(600, [this] { save(); })
 	{
-		m_saveTimer.setSingleShot(true);
-		m_saveTimer.setInterval(600);
-		connect(&m_saveTimer, &QTimer::timeout, this, [this] { save(); });
-		connect(&m_editor, &editor::EditorController::contentModified, this, &AppController::onEditorModified);
-		connect(&m_editor, &editor::EditorController::documentChanged, this,
-			[this]
-			{
-				// qml editor attached its document, show the open note
-				if (!m_currentPath.isEmpty())
-				{
-					loadFromDisk(false);
-				}
-			}
-		);
-		connect(&m_watcher, &FileWatcher::treeChanged, this, &AppController::rescan);
-		connect(&m_watcher, &FileWatcher::fileChanged, this, &AppController::onFileChanged);
-		connect(&m_model, &NoteTreeModel::expandedFoldersChanged, this, [this] { m_settings->setExpandedFolders(m_model.expandedFolders()); });
+		m_connections = {
+			m_editor.contentModified.connect([this] { onEditorModified(); }),
+			m_watcher.treeChanged.connect([this] { rescan(); }),
+			m_watcher.fileChanged.connect([this](const std::string &path) { onFileChanged(path); }),
+			m_model.expandedFoldersChanged.connect([this] { m_settings->setExpandedFolders(m_model.expandedFolders()); }),
+		};
 
-		for (const QString &path : m_settings->externalNotes())
+		for (const std::string &path : m_settings->externalNotes())
 		{
-			if (const QString clean = cleanPath(path); !clean.isEmpty() && !m_external.contains(clean))
+			if (const std::string clean = paths::clean(path); !clean.empty() && !contains(m_external, clean))
 			{
-				m_external << clean;
+				m_external.push_back(clean);
 			}
 		}
-		for (const QString &path : m_settings->pinnedNotes())
+		for (const std::string &path : m_settings->pinnedNotes())
 		{
-			if (const QString clean = cleanPath(path); !clean.isEmpty() && !m_pinned.contains(clean))
+			if (const std::string clean = paths::clean(path); !clean.empty() && !contains(m_pinned, clean))
 			{
-				m_pinned << clean;
+				m_pinned.push_back(clean);
 			}
 		}
 		m_model.setPinned(m_pinned);
 		updateExternal();
 
-		const QString saved = m_settings->notesDirectory();
-		if (!saved.isEmpty() && QFileInfo(saved).isDir())
+		const std::string saved = m_settings->notesDirectory();
+		if (!saved.empty() && paths::isFolder(saved))
 		{
-			setRoot(cleanPath(saved));
+			setRoot(paths::clean(saved));
 			m_model.setExpandedFolders(m_settings->expandedFolders());
-			const QString last = m_settings->lastOpenedNote();
-			if (!last.isEmpty() && QFileInfo::exists(last) && canOpen(last))
+			const std::string last = m_settings->lastOpenedNote();
+			if (!last.empty() && paths::exists(last) && canOpen(last))
 			{
 				openNote(last);
 			}
-			else if (const QString first = m_model.firstNote(); !first.isEmpty())
+			else if (const std::string first = m_model.firstNote(); !first.empty())
 			{
 				openNote(first);
 			}
@@ -134,74 +105,64 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		shutdown();
 	}
 
-	QString AppController::version() const
+	std::string AppController::version() const
 	{
-		return QStringLiteral(SIMPLENOTE_VERSION);
+		return SIMPLENOTE_VERSION;
 	}
 
-	QString AppController::defaultNotesDirectory() const
+	std::string AppController::defaultNotesDirectory() const
 	{
-		QString documents = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
-		if (documents.isEmpty())
-		{
-			documents = QDir::homePath();
-		}
-		return QDir(documents).filePath(QStringLiteral("SimpleNotes"));
+		return paths::join(paths::documents(), "SimpleNotes");
 	}
 
-	QString AppController::notesDirectoryDisplay() const
+	std::string AppController::notesDirectoryDisplay() const
 	{
-		const QString home = QDir::homePath();
-		if (m_root.startsWith(home + QLatin1Char('/')))
-		{
-			return QStringLiteral("~") + m_root.mid(home.size());
-		}
-		return QDir::toNativeSeparators(m_root);
+		return paths::display(m_root);
 	}
 
-	QString AppController::currentNoteName() const
+	std::string AppController::currentNoteName() const
 	{
-		return m_currentPath.isEmpty() ? QString() : QFileInfo(m_currentPath).completeBaseName();
+		return m_currentPath.empty() ? std::string() : paths::baseName(m_currentPath);
 	}
 
-	QString AppController::currentNoteFolder() const
+	std::string AppController::currentNoteFolder() const
 	{
-		if (m_currentPath.isEmpty())
+		if (m_currentPath.empty())
 		{
 			return {};
 		}
 		if (isExternal(m_currentPath))
 		{
-			const QString dir = QFileInfo(m_currentPath).path();
-			const QString home = QDir::homePath();
-			return isUnder(dir, home) ? QStringLiteral("~") + dir.mid(home.size()) : dir;
+			return paths::display(paths::parent(m_currentPath));
 		}
-		const QString folder = QDir(m_root).relativeFilePath(QFileInfo(m_currentPath).path());
-		return folder == QLatin1String(".") ? QString() : folder;
+		const std::string folder = paths::relative(paths::parent(m_currentPath), m_root);
+		return folder == "." ? std::string() : folder;
 	}
 
-	void AppController::report(const QString &message)
+	void AppController::report(const std::string &message)
 	{
-		qWarning("%s", qPrintable(message));
-		emit errorOccurred(message);
+		log::warn("app", message);
+		errorOccurred.emit(message);
 	}
 
-	bool AppController::chooseNotesDirectory(const QString &pathOrUrl)
+	bool AppController::chooseNotesDirectory(const std::string &pathOrUrl)
 	{
-		const QString path = resolveLocalPath(pathOrUrl);
-		if (path.isEmpty())
+		const std::string path = paths::resolve(pathOrUrl);
+		if (path.empty())
 		{
-			report(tr("Please choose a folder."));
+			report("Please choose a folder.");
 			return false;
 		}
-		if (!QDir().mkpath(path))
+		std::error_code code;
+		std::filesystem::create_directories(toPath(path), code);
+		if (!paths::isFolder(path))
 		{
-			report(tr("The folder %1 could not be created.").arg(QDir::toNativeSeparators(path)));
+			report(text::arg("The folder %1 could not be created.", path));
 			return false;
 		}
-		if (!QFileInfo(path).isWritable())
+		if (!paths::isWritable(path))
 		{
-			report(tr("The folder %1 is not writable.").arg(QDir::toNativeSeparators(path)));
+			report(text::arg("The folder %1 is not writable.", path));
 			return false;
 		}
 
@@ -219,23 +180,23 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 			}
 			else
 			{
-				report(QString::fromStdString(error));
+				report(error);
 			}
 		}
-		if (const QString first = m_model.firstNote(); !first.isEmpty())
+		if (const std::string first = m_model.firstNote(); !first.empty())
 		{
 			openNote(first);
 		}
 		return true;
 	}
 
-	void AppController::setRoot(const QString &root)
+	void AppController::setRoot(const std::string &root)
 	{
 		m_root = root;
 		m_manager = std::make_unique<notes::NoteManager>(toPath(root));
 		m_watcher.setRoot(root);
 		rescan();
-		emit notesDirectoryChanged();
+		notesDirectoryChanged.emit();
 	}
 
 	void AppController::rescan()
@@ -254,23 +215,23 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		rescan();
 	}
 
-	void AppController::openNote(const QString &rawPath)
+	void AppController::openNote(const std::string &rawPath)
 	{
-		const QString path = cleanPath(rawPath);
-		if (path == m_currentPath || path.isEmpty())
+		const std::string path = paths::clean(rawPath);
+		if (path == m_currentPath || path.empty())
 		{
 			return;
 		}
 		if (!canOpen(path))
 		{
-			report(tr("This note is outside of the notes folder."));
+			report("This note is outside of the notes folder.");
 			return;
 		}
 
 		// leave the current note in a safe state
-		if (!m_currentPath.isEmpty())
+		if (!m_currentPath.empty())
 		{
-			emit aboutToLeaveNote();
+			aboutToLeaveNote.emit();
 			if (m_externalState != ExternalState::NoExternalChange && m_dirty)
 			{
 				saveConflictCopy();
@@ -287,33 +248,33 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		setExternalState(ExternalState::NoExternalChange);
 		m_model.reveal(path);
 		loadFromDisk(false);
-		emit currentNoteChanged();
-		emit currentNotePinnedChanged();
+		currentNoteChanged.emit();
+		currentNotePinnedChanged.emit();
 	}
 
-	bool AppController::canOpen(const QString &path) const
+	bool AppController::canOpen(const std::string &path) const
 	{
 		return isExternal(path) || (m_manager && m_manager->contains(toPath(path)));
 	}
 
-	bool AppController::isExternal(const QString &path) const
+	bool AppController::isExternal(const std::string &path) const
 	{
-		return !path.isEmpty() && m_external.contains(path);
+		return !path.empty() && contains(m_external, path);
 	}
 
-	bool AppController::isPinned(const QString &path) const
+	bool AppController::isPinned(const std::string &path) const
 	{
-		return !path.isEmpty() && m_pinned.contains(path);
+		return !path.empty() && contains(m_pinned, path);
 	}
 
-	void AppController::setExternalNotes(const QStringList &paths)
+	void AppController::setExternalNotes(const std::vector<std::string> &paths)
 	{
 		m_external = paths;
 		m_settings->setExternalNotes(paths);
 		updateExternal();
 	}
 
-	void AppController::setPinnedNotes(const QStringList &paths)
+	void AppController::setPinnedNotes(const std::vector<std::string> &paths)
 	{
 		const bool wasPinned = currentNotePinned();
 		m_pinned = paths;
@@ -321,55 +282,55 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		m_model.setPinned(paths);
 		if (wasPinned != currentNotePinned())
 		{
-			emit currentNotePinnedChanged();
+			currentNotePinnedChanged.emit();
 		}
 	}
 
 	void AppController::updateExternal()
 	{
 		// missing files stay remembered (e.g. an unmounted drive) but are not listed
-		QStringList existing;
-		QStringList folders;
-		for (const QString &path : m_external)
+		std::vector<std::string> existing;
+		std::vector<std::string> folders;
+		for (const std::string &path : m_external)
 		{
-			if (QFileInfo(path).isFile())
+			if (paths::isFile(path))
 			{
-				existing << path;
+				existing.push_back(path);
 			}
-			if (const QString folder = QFileInfo(path).path(); !folders.contains(folder))
+			if (const std::string folder = paths::parent(path); !contains(folders, folder))
 			{
-				folders << folder;
+				folders.push_back(folder);
 			}
 		}
 		m_model.setExternal(existing);
 		m_watcher.setExtraFolders(folders);
 	}
 
-	bool AppController::importNote(const QString &pathOrUrl)
+	bool AppController::importNote(const std::string &pathOrUrl)
 	{
-		const QString path = resolveLocalPath(pathOrUrl);
-		if (path.isEmpty() || !QFileInfo(path).isFile())
+		const std::string path = paths::resolve(pathOrUrl);
+		if (path.empty() || !paths::isFile(path))
 		{
-			report(tr("The file %1 does not exist.").arg(QDir::toNativeSeparators(path.isEmpty() ? pathOrUrl : path)));
+			report(text::arg("The file %1 does not exist.", path.empty() ? pathOrUrl : path));
 			return false;
 		}
 		if (!notes::NoteManager::isNoteFile(toPath(path)))
 		{
-			report(tr("Only Markdown (.md) and text (.txt) files can be opened."));
+			report("Only Markdown (.md) and text (.txt) files can be opened.");
 			return false;
 		}
-		if (!(m_manager && m_manager->contains(toPath(path))) && !m_external.contains(path))
+		if (!(m_manager && m_manager->contains(toPath(path))) && !contains(m_external, path))
 		{
-			setExternalNotes(m_external + QStringList{path});
+			setExternalNotes(with(m_external, path));
 		}
 		openNote(path);
 		return m_currentPath == path;
 	}
 
-	void AppController::removeExternal(const QString &rawPath)
+	void AppController::removeExternal(const std::string &rawPath)
 	{
-		const QString path = cleanPath(rawPath);
-		if (!m_external.contains(path))
+		const std::string path = paths::clean(rawPath);
+		if (!contains(m_external, path))
 		{
 			return;
 		}
@@ -378,25 +339,25 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		{
 			closeNote();
 		}
-		QStringList external = m_external;
-		external.removeAll(path);
-		QStringList pinned = m_pinned;
-		pinned.removeAll(path);
+		std::vector<std::string> external = m_external;
+		std::erase(external, path);
+		std::vector<std::string> pinned = m_pinned;
+		std::erase(pinned, path);
 		setPinnedNotes(pinned);
 		setExternalNotes(external);
 		if (current)
 		{
-			if (const QString first = m_model.firstNote(); !first.isEmpty())
+			if (const std::string first = m_model.firstNote(); !first.empty())
 			{
 				openNote(first);
 			}
 		}
 	}
 
-	void AppController::setPinned(const QString &rawPath, bool pinned)
+	void AppController::setPinned(const std::string &rawPath, bool pinned)
 	{
-		const QString path = cleanPath(rawPath);
-		if (path.isEmpty() || isPinned(path) == pinned)
+		const std::string path = paths::clean(rawPath);
+		if (path.empty() || isPinned(path) == pinned)
 		{
 			return;
 		}
@@ -404,68 +365,69 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		{
 			return; // only notes can be pinned
 		}
-		QStringList list = m_pinned;
+		std::vector<std::string> list = m_pinned;
 		if (pinned)
 		{
-			list << path;
+			list.push_back(path);
 		}
 		else
 		{
-			list.removeAll(path);
+			std::erase(list, path);
 		}
 		setPinnedNotes(list);
 	}
 
-	void AppController::movePinned(const QString &rawPath, int index)
+	void AppController::movePinned(const std::string &rawPath, int index)
 	{
-		const QString path = cleanPath(rawPath);
-		QStringList order = m_model.visiblePinned();
-		const auto from = order.indexOf(path);
-		if (from < 0 || index < 0 || index >= order.size() || from == index)
+		const std::string path = paths::clean(rawPath);
+		std::vector<std::string> order = m_model.visiblePinned();
+		const auto from = std::find(order.begin(), order.end(), path);
+		if (from == order.end() || index < 0 || index >= static_cast<int>(order.size()) || std::distance(order.begin(), from) == index)
 		{
 			return;
 		}
-		order.move(from, index);
+		order.erase(from);
+		order.insert(order.begin() + index, path);
 		// pins of notes that are not listed right now keep their place at the end
-		for (const QString &pinned : m_pinned)
+		for (const std::string &pinned : m_pinned)
 		{
-			if (!order.contains(pinned))
+			if (!contains(order, pinned))
 			{
-				order << pinned;
+				order.push_back(pinned);
 			}
 		}
 		setPinnedNotes(order);
 	}
 
-	void AppController::togglePinned(const QString &rawPath)
+	void AppController::togglePinned(const std::string &rawPath)
 	{
-		const QString path = cleanPath(rawPath);
+		const std::string path = paths::clean(rawPath);
 		setPinned(path, !isPinned(path));
 	}
 
 	void AppController::closeNote()
 	{
-		if (m_currentPath.isEmpty())
+		if (m_currentPath.empty())
 		{
 			return;
 		}
 		save();
 		m_currentPath.clear();
 		m_dirty = false;
-		m_watcher.setWatchedFile(QString());
+		m_watcher.setWatchedFile({});
 		setExternalState(ExternalState::NoExternalChange);
 		setSaveState(SaveState::Saved);
 		m_loading = true;
-		m_editor.loadMarkdown(QString());
+		m_editor.loadMarkdown({});
 		m_loading = false;
-		emit currentNoteChanged();
-		emit currentNotePinnedChanged();
-		emit noteLoaded();
+		currentNoteChanged.emit();
+		currentNotePinnedChanged.emit();
+		noteLoaded.emit();
 	}
 
 	void AppController::loadFromDisk(bool keepCursor)
 	{
-		QString text;
+		std::string text;
 		std::string raw;
 		std::string error;
 		if (notes::readFile(toPath(m_currentPath), &raw, &error))
@@ -474,15 +436,16 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 			const notes::NoteText note = notes::decodeNote(raw);
 			m_bom = note.hadBom;
 			m_crlf = note.crlf;
-			text = QString::fromStdString(note.text);
+			text = note.text;
 		}
 		else
 		{
-			report(QString::fromStdString(error));
+			report(error);
 			m_diskHash = 0;
 		}
 		m_saveTimer.stop();
 		m_loading = true;
+		const editor::Selection selection = m_editor.selection();
 		if (notes::NoteManager::isPlainTextFile(toPath(m_currentPath)))
 		{
 			m_editor.loadPlainText(text);
@@ -491,19 +454,23 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		{
 			m_editor.loadMarkdown(text);
 		}
+		if (keepCursor)
+		{
+			m_editor.select(selection.anchor, selection.cursor);
+		}
 		m_loading = false;
 		m_savedMarkdown = m_editor.text();
 		m_dirty = false;
 		setSaveState(SaveState::Saved);
 		if (!keepCursor)
 		{
-			emit noteLoaded();
+			noteLoaded.emit();
 		}
 	}
 
 	void AppController::onEditorModified()
 	{
-		if (m_loading || m_currentPath.isEmpty())
+		if (m_loading || m_currentPath.empty())
 		{
 			return;
 		}
@@ -518,7 +485,7 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 	bool AppController::save()
 	{
 		m_saveTimer.stop();
-		if (!m_dirty || m_currentPath.isEmpty() || !m_manager)
+		if (!m_dirty || m_currentPath.empty() || !m_manager)
 		{
 			return true;
 		}
@@ -527,15 +494,15 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 			return false; // waiting for the user to decide
 		}
 
-		const QString markdownText = m_editor.text();
-		if (markdownText == m_savedMarkdown && QFileInfo::exists(m_currentPath))
+		const std::string markdownText = m_editor.text();
+		if (markdownText == m_savedMarkdown && paths::exists(m_currentPath))
 		{
 			// no semantic change (e.g. formatting toggled back), keep the file as is
 			m_dirty = false;
 			setSaveState(SaveState::Saved);
 			return true;
 		}
-		const std::string markdown = markdownText.toStdString();
+		const std::string markdown = markdownText;
 		const std::string content = notes::encodeNote(markdown, m_bom, m_crlf);
 		const std::uint64_t hash = notes::contentHash(content);
 
@@ -543,11 +510,11 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		auto failed = [&]
 		{
 			setSaveState(SaveState::SaveFailed);
-			report(tr("Could not save the note: %1").arg(QString::fromStdString(error)));
+			report(text::arg("Could not save the note: %1", error));
 			return false;
 		};
 		// make sure nobody changed the file since we last read or wrote it
-		if (m_externalState == ExternalState::NoExternalChange && QFileInfo::exists(m_currentPath))
+		if (m_externalState == ExternalState::NoExternalChange && paths::exists(m_currentPath))
 		{
 			std::string onDisk;
 			if (!notes::readFile(toPath(m_currentPath), &onDisk, &error))
@@ -560,7 +527,7 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 				return false;
 			}
 		}
-		if (hash != m_diskHash || !QFileInfo::exists(m_currentPath))
+		if (hash != m_diskHash || !paths::exists(m_currentPath))
 		{
 			setSaveState(SaveState::Saving);
 			if (!notes::writeFileAtomic(toPath(m_currentPath), content, &error))
@@ -571,10 +538,6 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		}
 		m_savedMarkdown = markdownText;
 		m_dirty = false;
-		if (m_editor.document())
-		{
-			m_editor.document()->setModified(false);
-		}
 		setExternalState(ExternalState::NoExternalChange);
 		setSaveState(SaveState::Saved);
 		return true;
@@ -587,11 +550,11 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 
 	void AppController::shutdown()
 	{
-		if (m_currentPath.isEmpty())
+		if (m_currentPath.empty())
 		{
 			return;
 		}
-		emit aboutToLeaveNote();
+		aboutToLeaveNote.emit();
 		if (m_externalState == ExternalState::ExternalConflict && m_dirty)
 		{
 			saveConflictCopy();
@@ -603,27 +566,27 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		m_settings->sync();
 	}
 
-	QString AppController::saveConflictCopy()
+	std::string AppController::saveConflictCopy()
 	{
-		const std::string content = notes::encodeNote(m_editor.text().toStdString(), m_bom, m_crlf);
-		const auto folder = toPath(QFileInfo(m_currentPath).path());
-		const std::string extension = QStringLiteral(".%1").arg(QFileInfo(m_currentPath).suffix().toLower()).toStdString();
+		const std::string content = notes::encodeNote(m_editor.text(), m_bom, m_crlf);
+		const auto folder = toPath(paths::parent(m_currentPath));
+		const std::string extension = "." + text::toLower(paths::suffix(m_currentPath));
 		std::string error;
 		const bool external = isExternal(m_currentPath);
 		// external notes get the copy next to them, outside the notes folder
 		notes::NoteManager local(folder);
 		notes::NoteManager *manager = external ? &local : m_manager.get();
-		const auto copy = manager ? manager->createNote(folder, currentNoteName().toStdString() + " (conflicted copy)", content, extension, &error) : std::nullopt;
+		const auto copy = manager ? manager->createNote(folder, currentNoteName() + " (conflicted copy)", content, extension, &error) : std::nullopt;
 		if (!copy)
 		{
-			report(tr("Could not save a copy of your changes: %1").arg(QString::fromStdString(error)));
+			report(text::arg("Could not save a copy of your changes: %1", error));
 			return {};
 		}
 		m_dirty = false;
-		const QString created = fromPath(*copy);
+		const std::string created = fromPath(*copy);
 		if (external)
 		{
-			setExternalNotes(m_external + QStringList{created});
+			setExternalNotes(with(m_external, created));
 		}
 		rescan();
 		return created;
@@ -631,18 +594,18 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 
 	void AppController::keepMine()
 	{
-		if (m_currentPath.isEmpty())
+		if (m_currentPath.empty())
 		{
 			return;
 		}
 		// overwrite whatever is on disk with the editor content
-		const QString markdown = m_editor.text();
-		const std::string content = notes::encodeNote(markdown.toStdString(), m_bom, m_crlf);
+		const std::string markdown = m_editor.text();
+		const std::string content = notes::encodeNote(markdown, m_bom, m_crlf);
 		std::string error;
 		if (!notes::writeFileAtomic(toPath(m_currentPath), content, &error))
 		{
 			setSaveState(SaveState::SaveFailed);
-			report(tr("Could not save the note: %1").arg(QString::fromStdString(error)));
+			report(text::arg("Could not save the note: %1", error));
 			return;
 		}
 		m_diskHash = notes::contentHash(content);
@@ -656,11 +619,11 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 
 	void AppController::loadTheirs()
 	{
-		if (m_currentPath.isEmpty())
+		if (m_currentPath.empty())
 		{
 			return;
 		}
-		if (!QFileInfo::exists(m_currentPath))
+		if (!paths::exists(m_currentPath))
 		{
 			m_dirty = false;
 			closeNote();
@@ -670,13 +633,13 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		loadFromDisk(true);
 	}
 
-	void AppController::onFileChanged(const QString &path)
+	void AppController::onFileChanged(const std::string &path)
 	{
 		if (path != m_currentPath)
 		{
 			return;
 		}
-		if (!QFileInfo::exists(path))
+		if (!paths::exists(path))
 		{
 			// deleted or renamed elsewhere, keep the text and let the user decide
 			setExternalState(ExternalState::ExternalDeleted);
@@ -714,7 +677,7 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 			return;
 		}
 		m_saveState = state;
-		emit saveStateChanged();
+		saveStateChanged.emit();
 	}
 
 	void AppController::setExternalState(ExternalState state)
@@ -724,43 +687,43 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 			return;
 		}
 		m_externalState = state;
-		emit externalStateChanged();
+		externalStateChanged.emit();
 	}
 
-	QString AppController::createNote(const QString &folder, const QString &type)
+	std::string AppController::createNote(const std::string &folder, const std::string &type)
 	{
 		if (!m_manager)
 		{
 			return {};
 		}
-		const QString dir = folder.isEmpty() ? m_root : (isFolder(folder) ? folder : QFileInfo(folder).path());
-		const std::string extension = type.compare(QLatin1String("txt"), Qt::CaseInsensitive) == 0 ? ".txt" : ".md";
+		const std::string dir = folder.empty() ? m_root : (isFolder(folder) ? folder : paths::parent(folder));
+		const std::string extension = text::toLower(type) == "txt" ? ".txt" : ".md";
 		std::string error;
 		const auto path = m_manager->createNote(toPath(dir), "Untitled", {}, extension, &error);
 		if (!path)
 		{
-			report(QString::fromStdString(error));
+			report(error);
 			return {};
 		}
-		const QString created = fromPath(*path);
+		const std::string created = fromPath(*path);
 		m_watcher.refreshFolders();
 		rescan();
 		openNote(created);
 		return created;
 	}
 
-	QString AppController::createFolder(const QString &folder)
+	std::string AppController::createFolder(const std::string &folder)
 	{
 		if (!m_manager)
 		{
 			return {};
 		}
-		const QString dir = folder.isEmpty() ? m_root : (isFolder(folder) ? folder : QFileInfo(folder).path());
+		const std::string dir = folder.empty() ? m_root : (isFolder(folder) ? folder : paths::parent(folder));
 		std::string error;
 		const auto path = m_manager->createFolder(toPath(dir), "New folder", &error);
 		if (!path)
 		{
-			report(QString::fromStdString(error));
+			report(error);
 			return {};
 		}
 		m_model.setExpanded(dir, true);
@@ -769,48 +732,48 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		return fromPath(*path);
 	}
 
-	void AppController::pathMoved(const QString &from, const QString &to)
+	void AppController::pathMoved(const std::string &from, const std::string &to)
 	{
-		if (m_currentPath == from || m_currentPath.startsWith(from + QLatin1Char('/')))
+		if (m_currentPath == from || paths::isUnder(m_currentPath, from))
 		{
-			m_currentPath = to + m_currentPath.mid(from.size());
+			m_currentPath = to + m_currentPath.substr(from.size());
 			m_watcher.setWatchedFile(m_currentPath);
 			m_settings->setLastOpenedNote(m_currentPath);
-			emit currentNoteChanged();
+			currentNoteChanged.emit();
 		}
-		auto remap = [&](QStringList list)
+		auto remap = [&](std::vector<std::string> list)
 		{
-			for (QString &path : list)
+			for (std::string &path : list)
 			{
-				if (isUnder(path, from))
+				if (paths::isUnder(path, from))
 				{
-					path = to + path.mid(from.size());
+					path = to + path.substr(from.size());
 				}
 			}
 			return list;
 		};
-		if (std::any_of(m_external.begin(), m_external.end(), [&](const QString &path) { return isUnder(path, from); }))
+		if (std::any_of(m_external.begin(), m_external.end(), [&](const std::string &path) { return paths::isUnder(path, from); }))
 		{
 			setExternalNotes(remap(m_external));
 		}
-		if (std::any_of(m_pinned.begin(), m_pinned.end(), [&](const QString &path) { return isUnder(path, from); }))
+		if (std::any_of(m_pinned.begin(), m_pinned.end(), [&](const std::string &path) { return paths::isUnder(path, from); }))
 		{
 			setPinnedNotes(remap(m_pinned));
 		}
-		QStringList expanded = m_model.expandedFolders();
-		for (QString &folder : expanded)
+		std::vector<std::string> expanded = m_model.expandedFolders();
+		for (std::string &folder : expanded)
 		{
-			if (folder == from || folder.startsWith(from + QLatin1Char('/')))
+			if (paths::isUnder(folder, from))
 			{
-				folder = to + folder.mid(from.size());
+				folder = to + folder.substr(from.size());
 			}
 		}
 		m_model.setExpandedFolders(expanded);
 	}
 
-	bool AppController::rename(const QString &rawPath, const QString &newName)
+	bool AppController::rename(const std::string &rawPath, const std::string &newName)
 	{
-		const QString path = cleanPath(rawPath);
+		const std::string path = paths::clean(rawPath);
 		const bool external = isExternal(path);
 		if (!m_manager && !external)
 		{
@@ -823,15 +786,15 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		}
 		std::string error;
 		// external notes are renamed in their own folder
-		notes::NoteManager local(toPath(QFileInfo(path).path()));
+		notes::NoteManager local(toPath(paths::parent(path)));
 		notes::NoteManager &manager = external ? local : *m_manager;
-		const auto result = manager.rename(toPath(path), newName.trimmed().toStdString(), &error);
+		const auto result = manager.rename(toPath(path), text::trimmed(newName), &error);
 		if (!result)
 		{
-			report(QString::fromStdString(error));
+			report(error);
 			return false;
 		}
-		const QString renamed = fromPath(*result);
+		const std::string renamed = fromPath(*result);
 		if (renamed != path)
 		{
 			pathMoved(path, renamed);
@@ -846,31 +809,31 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		return true;
 	}
 
-	bool AppController::move(const QString &rawPath, const QString &targetFolder)
+	bool AppController::move(const std::string &rawPath, const std::string &targetFolder)
 	{
 		if (!m_manager)
 		{
 			return false;
 		}
-		const QString path = cleanPath(rawPath);
+		const std::string path = paths::clean(rawPath);
 		if (isExternal(path))
 		{
-			report(tr("Notes outside of the notes folder cannot be moved."));
+			report("Notes outside of the notes folder cannot be moved.");
 			return false;
 		}
-		if (isUnder(m_currentPath, path))
+		if (paths::isUnder(m_currentPath, path))
 		{
 			save();
 		}
-		const QString target = targetFolder.isEmpty() ? m_root : cleanPath(targetFolder);
+		const std::string target = targetFolder.empty() ? m_root : paths::clean(targetFolder);
 		std::string error;
 		const auto result = m_manager->move(toPath(path), toPath(target), &error);
 		if (!result)
 		{
-			report(QString::fromStdString(error));
+			report(error);
 			return false;
 		}
-		const QString moved = fromPath(*result);
+		const std::string moved = fromPath(*result);
 		if (moved != path)
 		{
 			pathMoved(path, moved);
@@ -881,9 +844,9 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		return true;
 	}
 
-	bool AppController::remove(const QString &rawPath)
+	bool AppController::remove(const std::string &rawPath)
 	{
-		const QString path = cleanPath(rawPath);
+		const std::string path = paths::clean(rawPath);
 		if (isExternal(path))
 		{
 			removeExternal(path); // never deletes a file outside the notes folder
@@ -896,22 +859,22 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		const auto fsPath = toPath(path);
 		if (!m_manager->contains(fsPath) || path == m_root)
 		{
-			report(tr("This item cannot be deleted."));
+			report("This item cannot be deleted.");
 			return false;
 		}
-		const bool folder = QFileInfo(path).isDir();
+		const bool folder = paths::isFolder(path);
 		if (folder && !m_manager->folderContainsOnlyNotes(fsPath))
 		{
-			report(tr("\"%1\" contains files that are not notes, so it was not deleted.").arg(QFileInfo(path).fileName()));
+			report(text::arg("\"%1\" contains files that are not notes, so it was not deleted.", paths::fileName(path)));
 			return false;
 		}
 		if (!folder && !notes::NoteManager::isNoteFile(fsPath))
 		{
-			report(tr("Only notes and folders can be deleted."));
+			report("Only notes and folders can be deleted.");
 			return false;
 		}
 
-		const bool containsCurrent = m_currentPath == path || m_currentPath.startsWith(path + QLatin1Char('/'));
+		const bool containsCurrent = m_currentPath == path || paths::isUnder(m_currentPath, path);
 		if (containsCurrent)
 		{
 			m_dirty = false; // deleted by the user, do not write it back
@@ -919,18 +882,18 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 			closeNote();
 		}
 
-		if (!QFile::moveToTrash(path))
+		if (!moveToTrash(path))
 		{
 			std::string error;
 			if (!m_manager->remove(fsPath, &error))
 			{
-				report(QString::fromStdString(error));
+				report(error);
 				rescan();
 				return false;
 			}
 		}
-		QStringList pinned = m_pinned;
-		pinned.erase(std::remove_if(pinned.begin(), pinned.end(), [&](const QString &pinnedPath) { return isUnder(pinnedPath, path); }), pinned.end());
+		std::vector<std::string> pinned = m_pinned;
+		pinned.erase(std::remove_if(pinned.begin(), pinned.end(), [&](const std::string &pinnedPath) { return paths::isUnder(pinnedPath, path); }), pinned.end());
 		if (pinned != m_pinned)
 		{
 			setPinnedNotes(pinned);
@@ -939,7 +902,7 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		rescan();
 		if (containsCurrent)
 		{
-			if (const QString first = m_model.firstNote(); !first.isEmpty())
+			if (const std::string first = m_model.firstNote(); !first.empty())
 			{
 				openNote(first);
 			}
@@ -947,58 +910,71 @@ If you know Markdown, the usual shortcuts work too: start a line with `# ` for a
 		return true;
 	}
 
-	bool AppController::isFolder(const QString &path) const
+	bool AppController::isFolder(const std::string &path) const
 	{
-		return QFileInfo(path).isDir();
+		return paths::isFolder(path);
 	}
 
-	QString AppController::parentFolder(const QString &path) const
+	std::string AppController::parentFolder(const std::string &path) const
 	{
-		return QFileInfo(path).path();
+		return paths::parent(path);
 	}
 
-	void AppController::showInFileManager(const QString &path)
+	void AppController::showInFileManager(const std::string &path)
 	{
-		const QString target = path.isEmpty() ? m_root : (isFolder(path) ? path : QFileInfo(path).path());
-		QDesktopServices::openUrl(QUrl::fromLocalFile(target));
+		const std::string target = path.empty() ? m_root : (isFolder(path) ? path : paths::parent(path));
+		openUrl(paths::toFileUrl(target));
 	}
 
-	bool AppController::openLink(const QString &href)
+	bool AppController::openUrl(const std::string &url)
 	{
-		if (href.isEmpty() || href.startsWith(QLatin1Char('#')))
+		if (m_urlOpener && m_urlOpener(url))
+		{
+			return true;
+		}
+		report(text::arg("Could not open %1.", url));
+		return false;
+	}
+
+	bool AppController::openLink(const std::string &href)
+	{
+		if (href.empty() || href.starts_with('#'))
 		{
 			return false;
 		}
-		const QUrl url(href);
-		if (url.scheme().isEmpty() || url.isLocalFile())
+		const std::size_t colon = href.find(':');
+		const bool file = href.starts_with("file:");
+		// one letter is a windows drive, not a scheme
+		const bool scheme = colon != std::string::npos && colon > 1 && href.find_first_of("/ ") > colon;
+		if (file || !scheme)
 		{
-			QString local = url.isLocalFile() ? url.toLocalFile() : QUrl::fromPercentEncoding(href.toUtf8());
-			local = local.section(QLatin1Char('#'), 0, 0);
-			const QString base = m_currentPath.isEmpty() ? m_root : QFileInfo(m_currentPath).path();
-			QString target = cleanPath(QDir(base).absoluteFilePath(local));
-			if (QFileInfo(target).suffix().isEmpty())
+			const std::string local = file ? paths::resolve(href) : paths::percentDecode(href.substr(0, href.find('#')));
+			const std::string base = m_currentPath.empty() ? m_root : paths::parent(m_currentPath);
+			const bool absolute = notes::pathFromUtf8(local).is_absolute();
+			std::string target = paths::clean(absolute ? local : paths::join(base, local));
+			if (paths::suffix(target).empty())
 			{
-				if (QFileInfo::exists(target + QStringLiteral(".md")))
+				if (paths::exists(target + ".md"))
 				{
-					target += QStringLiteral(".md");
+					target += ".md";
 				}
-				else if (QFileInfo::exists(target + QStringLiteral(".txt")))
+				else if (paths::exists(target + ".txt"))
 				{
-					target += QStringLiteral(".txt");
+					target += ".txt";
 				}
 			}
 			if (notes::NoteManager::isNoteFile(toPath(target)) && canOpen(target))
 			{
-				if (QFileInfo::exists(target))
+				if (paths::exists(target))
 				{
 					openNote(target);
 					return true;
 				}
-				report(tr("The note \"%1\" does not exist.").arg(local));
+				report(text::arg("The note \"%1\" does not exist.", local));
 				return false;
 			}
-			return QDesktopServices::openUrl(QUrl::fromLocalFile(target));
+			return openUrl(paths::toFileUrl(target));
 		}
-		return QDesktopServices::openUrl(url);
+		return openUrl(href);
 	}
 }

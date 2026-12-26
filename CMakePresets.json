@@ -51,8 +51,7 @@
     {
       "name": "base",
       "hidden": true,
-      "output": { "outputOnFailure": true },
-      "environment": { "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software" }
+      "output": { "outputOnFailure": true }
     },
     { "name": "debug", "inherits": "base", "configurePreset": "debug" },
     { "name": "release", "inherits": "base", "configurePreset": "release" },

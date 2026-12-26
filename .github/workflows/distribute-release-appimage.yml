@@ -13,9 +13,6 @@ on:
 permissions:
   contents: write
 
-env:
-  QT_VERSION: "6.8.3"
-
 jobs:
   package:
     name: Build AppImage
@@ -37,19 +34,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            g++-12 ninja-build file patchelf libfuse2 \
-            libgl1-mesa-dev libegl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-0 \
-            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-randr0 \
-            libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 libxcb-xkb1 \
-            libwayland-dev fonts-dejavu-core
-      - name: Install Qt
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: ${{ env.QT_VERSION }}
-          host: linux
-          target: desktop
-          arch: linux_gcc_64
-          cache: true
+            g++-12 ninja-build pkg-config file patchelf libfuse2 fonts-dejavu-core \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libdrm-dev libgbm-dev libdbus-1-dev
       - name: Configure
         env:
           CC: gcc-12
@@ -62,9 +50,6 @@ jobs:
       - name: Build
         run: cmake --build build --parallel
       - name: Test
-        env:
-          QT_QPA_PLATFORM: offscreen
-          QT_QUICK_BACKEND: software
         run: ctest --test-dir build --output-on-failure
       - name: Package (AppImage)
         env:
@@ -72,22 +57,15 @@ jobs:
         run: |
           set -euo pipefail
           curl -fsSL -o linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
-          curl -fsSL -o linuxdeploy-plugin-qt https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage
-          chmod +x linuxdeploy linuxdeploy-plugin-qt
+          chmod +x linuxdeploy
           export PATH="$PWD:$PATH"
           APPDIR="$PWD/build/AppDir"
           DESTDIR="$APPDIR" cmake --install build --component app
-          # linuxdeploy-plugin-qt scans the QML sources to find the QML modules to bundle.
-          export QML_SOURCES_PATHS="$PWD/ui"
-          export EXTRA_PLATFORM_PLUGINS="libqwayland-egl.so;libqwayland-generic.so"
-          export EXTRA_QT_MODULES="waylandcompositor"
           export LINUXDEPLOY_OUTPUT_VERSION="$VERSION"
-          export QMAKE="$QT_ROOT_DIR/bin/qmake"
           export NO_STRIP=1
           mkdir -p dist
           cd dist
           linuxdeploy --appdir "$APPDIR" \
-            --plugin qt \
             --desktop-file "$APPDIR/usr/share/applications/simple-note.desktop" \
             --icon-file "$APPDIR/usr/share/icons/hicolor/256x256/apps/simple-note.png" \
             --output appimage

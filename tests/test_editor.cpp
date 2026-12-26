@@ -1,12 +1,9 @@
 // editor controller: formatting commands, key handling and markdown round trips
-#include "QtStringMaker.h"
+#include "base/Text.h"
 #include "editor/EditorController.h"
-#include "editor/TextDocumentBridge.h"
+#include "editor/Html.h"
 #include "markdown/MarkdownParser.h"
 #include "markdown/MarkdownSerializer.h"
-#include <QCoreApplication>
-#include <QTextCursor>
-#include <QTextDocument>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <functional>
@@ -14,56 +11,57 @@
 using namespace sn;
 using editor::EditorController;
 
+namespace style = markdown::style;
+
 namespace
 {
 	std::string throughDocument(const std::string &md)
 	{
-		QTextDocument doc;
-		editor::loadDocument(&doc, markdown::parse(md), editor::EditorTheme{});
-		return markdown::serialize(editor::readDocument(&doc));
+		EditorController editor;
+		editor.loadMarkdown(md);
+		return editor.toMarkdown();
 	}
 
 	struct Fixture
 	{
-		QTextDocument doc;
 		EditorController editor;
 
-		explicit Fixture(const QString &md)
+		explicit Fixture(const std::string &md)
 		{
-			editor.setDocument(&doc);
 			editor.loadMarkdown(md);
 		}
 
 		std::string markdown() const
 		{
-			return editor.toMarkdown().toStdString();
+			return editor.toMarkdown();
 		}
 
 		void select(int from, int to)
 		{
-			editor.setSelection(to, from, to);
+			editor.select(from, to);
 		}
 
-		void cursorAt(int pos)
+		void cursorAt(int position)
 		{
-			editor.setSelection(pos, pos, pos);
+			editor.setCursor(position);
 		}
 
-		// types at the cursor the way the TextEdit would
-		void type(const QString &text)
+		// position of a text, every character counts as one
+		int find(const std::string &text) const
 		{
-			QTextCursor c(&doc);
-			c.setPosition(cursorPos);
-			for (const QChar ch : text)
+			const std::u32string all = editor.document().text(0, editor.document().length());
+			const std::size_t at = all.find(text::toUtf32(text));
+			REQUIRE(at != std::u32string::npos);
+			return static_cast<int>(at);
+		}
+
+		void type(const std::string &text)
+		{
+			for (const char ch : text)
 			{
-				c.insertText(QString(ch));
-				cursorPos = c.position();
-				editor.setSelection(cursorPos, cursorPos, cursorPos);
-				QCoreApplication::processEvents();
+				editor.typeText(std::string(1, ch));
 			}
 		}
-
-		int cursorPos = 0;
 	};
 }
 
@@ -77,43 +75,41 @@ TEST_CASE("Markdown survives loading into the editor and reading back", "[editor
 	CHECK(throughDocument(input) == input);
 }
 
-TEST_CASE("Loading does not mark the document modified", "[editor]")
+TEST_CASE("Loading cannot be undone", "[editor]")
 {
 	Fixture const f("# Title\n\ntext\n");
-	CHECK_FALSE(f.doc.isModified());
-	CHECK_FALSE(f.doc.isUndoAvailable());
+	CHECK_FALSE(f.editor.canUndo());
 }
 
 TEST_CASE("Toggling inline styles on a selection", "[editor]")
 {
 	Fixture f("hello world\n");
 	f.select(0, 5);
-	f.editor.toggleStyle(static_cast<int>(EditorController::InlineStyle::Bold));
+	f.editor.toggleStyle(style::kBold);
 	CHECK(f.markdown() == "**hello** world\n");
-	CHECK(f.editor.bold());
-	f.editor.toggleStyle(static_cast<int>(EditorController::InlineStyle::Bold));
+	CHECK(f.editor.hasStyle(style::kBold));
+	f.editor.toggleStyle(style::kBold);
 	CHECK(f.markdown() == "hello world\n");
 
 	f.select(6, 11);
-	f.editor.toggleStyle(static_cast<int>(EditorController::InlineStyle::Italic));
-	f.editor.toggleStyle(static_cast<int>(EditorController::InlineStyle::Underline));
+	f.editor.toggleStyle(style::kItalic);
+	f.editor.toggleStyle(style::kUnderline);
 	CHECK(f.markdown() == "hello <u>*world*</u>\n");
 	f.editor.clearFormatting();
 	CHECK(f.markdown() == "hello world\n");
 
 	f.select(0, 5);
-	f.editor.toggleStyle(static_cast<int>(EditorController::InlineStyle::Code));
+	f.editor.toggleStyle(style::kCode);
 	CHECK(f.markdown() == "`hello` world\n");
 }
 
 TEST_CASE("A style toggled without selection applies to typed text", "[editor]")
 {
 	Fixture f("abc\n");
-	f.cursorPos = 3;
 	f.cursorAt(3);
-	f.editor.toggleStyle(static_cast<int>(EditorController::InlineStyle::Bold));
-	CHECK(f.editor.bold());
-	f.type(QStringLiteral(" def"));
+	f.editor.toggleStyle(style::kBold);
+	CHECK(f.editor.hasStyle(style::kBold));
+	f.type(" def");
 	CHECK(f.markdown() == "abc **def**\n");
 }
 
@@ -145,7 +141,7 @@ TEST_CASE("Lists: toggle, indent, outdent", "[editor]")
 {
 	Fixture f("a\n\nb\n\nc\n");
 	f.select(0, 5);
-	f.editor.toggleList(static_cast<int>(EditorController::ListType::BulletList));
+	f.editor.toggleList(EditorController::ListType::BulletList);
 	CHECK(f.markdown() == "- a\n- b\n- c\n");
 
 	f.cursorAt(2);
@@ -155,15 +151,15 @@ TEST_CASE("Lists: toggle, indent, outdent", "[editor]")
 	CHECK(f.markdown() == "- a\n- b\n- c\n");
 
 	f.select(0, 5);
-	f.editor.toggleList(static_cast<int>(EditorController::ListType::NumberedList));
+	f.editor.toggleList(EditorController::ListType::NumberedList);
 	CHECK(f.markdown() == "1. a\n2. b\n3. c\n");
 
-	f.editor.toggleList(static_cast<int>(EditorController::ListType::CheckList));
+	f.editor.toggleList(EditorController::ListType::CheckList);
 	CHECK(f.markdown() == "- [ ] a\n- [ ] b\n- [ ] c\n");
 	CHECK(f.editor.toggleTaskAt(2));
 	CHECK(f.markdown() == "- [ ] a\n- [x] b\n- [ ] c\n");
 
-	f.editor.toggleList(static_cast<int>(EditorController::ListType::CheckList));
+	f.editor.toggleList(EditorController::ListType::CheckList);
 	CHECK(f.markdown() == "a\n\nb\n\nc\n");
 }
 
@@ -173,27 +169,24 @@ TEST_CASE("Return key behaviour", "[editor]")
 	{
 		Fixture f("# Title\n");
 		f.cursorAt(5);
-		REQUIRE(f.editor.handleReturn(false));
-		f.cursorPos = 6;
-		f.type(QStringLiteral("text"));
+		f.editor.insertReturn(false);
+		f.type("text");
 		CHECK(f.markdown() == "# Title\n\ntext\n");
 	}
 	SECTION("Return in a checklist item creates an unchecked item")
 	{
 		Fixture f("- [x] done\n");
 		f.cursorAt(4);
-		REQUIRE(f.editor.handleReturn(false));
-		f.cursorPos = 5;
-		f.type(QStringLiteral("next"));
+		f.editor.insertReturn(false);
+		f.type("next");
 		CHECK(f.markdown() == "- [x] done\n- [ ] next\n");
 	}
 	SECTION("Return on an empty list item ends the list")
 	{
 		Fixture f("- a\n-\n");
 		f.cursorAt(2);
-		REQUIRE(f.editor.handleReturn(false));
-		f.cursorPos = 2;
-		f.type(QStringLiteral("para"));
+		f.editor.insertReturn(false);
+		f.type("para");
 		CHECK(f.markdown() == "- a\n\npara\n");
 	}
 	SECTION("``` and Return creates a code block, Return twice leaves it")
@@ -204,31 +197,29 @@ TEST_CASE("Return key behaviour", "[editor]")
 	SECTION("Typed fence")
 	{
 		Fixture f("");
-		f.type(QStringLiteral("```js"));
+		f.type("```js");
 		f.cursorAt(5);
-		REQUIRE(f.editor.handleReturn(false));
-		f.cursorPos = 0;
-		f.type(QStringLiteral("x"));
+		f.editor.insertReturn(false);
+		f.type("x");
 		f.cursorAt(1);
-		REQUIRE(f.editor.handleReturn(false));
+		f.editor.insertReturn(false);
 		f.cursorAt(2);
-		REQUIRE(f.editor.handleReturn(false));
-		f.cursorPos = 2;
-		f.type(QStringLiteral("after"));
+		f.editor.insertReturn(false);
+		f.type("after");
 		CHECK(f.markdown() == "```js\nx\n```\n\nafter\n");
 	}
 }
 
 TEST_CASE("Markdown shortcuts while typing", "[editor]")
 {
-	const auto [typed, expected] = GENERATE(table<QString, std::string>({
-		{QStringLiteral("# Title"), "# Title\n"},
-		{QStringLiteral("### Small"), "### Small\n"},
-		{QStringLiteral("- item"), "- item\n"},
-		{QStringLiteral("1. first"), "1. first\n"},
-		{QStringLiteral("[ ] task"), "- [ ] task\n"},
-		{QStringLiteral("> quote"), "> quote\n"},
-		{QStringLiteral("#hashtag"), "\\#hashtag\n"},
+	const auto [typed, expected] = GENERATE(table<std::string, std::string>({
+		{"# Title", "# Title\n"},
+		{"### Small", "### Small\n"},
+		{"- item", "- item\n"},
+		{"1. first", "1. first\n"},
+		{"[ ] task", "- [ ] task\n"},
+		{"> quote", "> quote\n"},
+		{"#hashtag", "\\#hashtag\n"},
 	}));
 	Fixture f("");
 	f.type(typed);
@@ -240,32 +231,33 @@ TEST_CASE("Backspace at the start of a block removes its formatting", "[editor]"
 {
 	Fixture f("# Title\n\n- item\n");
 	f.cursorAt(0);
-	REQUIRE(f.editor.handleBackspace());
+	f.editor.backspace();
 	CHECK(f.markdown() == "Title\n\n- item\n");
 	f.cursorAt(6);
-	REQUIRE(f.editor.handleBackspace());
+	f.editor.backspace();
 	CHECK(f.markdown() == "Title\n\nitem\n");
-	f.cursorAt(7);
-	CHECK_FALSE(f.editor.handleBackspace());
+	f.cursorAt(6);
+	f.editor.backspace(); // nothing left but the text
+	CHECK(f.markdown() == "Titleitem\n");
 }
 
 TEST_CASE("Links", "[editor]")
 {
 	Fixture f("see docs\n");
 	f.select(4, 8);
-	f.editor.setLink(QStringLiteral("example.com/docs"));
+	f.editor.setLink("example.com/docs");
 	CHECK(f.markdown() == "see [docs](https://example.com/docs)\n");
 	f.cursorAt(6);
-	CHECK(f.editor.link() == QStringLiteral("https://example.com/docs"));
-	f.editor.setLink(QStringLiteral("Other note.md"));
+	CHECK(f.editor.link() == "https://example.com/docs");
+	f.editor.setLink("Other note.md");
 	CHECK(f.markdown() == "see [docs](<Other note.md>)\n");
 	f.editor.removeLink();
 	CHECK(f.markdown() == "see docs\n");
 
-	f.cursorPos = 8;
-	f.type(QStringLiteral(" "));
+	f.cursorAt(8);
+	f.type(" ");
 	f.cursorAt(9);
-	f.editor.setLink(QStringLiteral("https://qt.io"), QStringLiteral("Qt"));
+	f.editor.setLink("https://qt.io", "Qt");
 	CHECK(f.markdown() == "see docs [Qt](https://qt.io)\n");
 }
 
@@ -276,34 +268,91 @@ TEST_CASE("Separators", "[editor]")
 	f.editor.insertRule();
 	CHECK(f.markdown() == "a\n\n---\n");
 	f.cursorAt(3);
-	REQUIRE(f.editor.handleBackspace());
+	f.editor.backspace();
 	CHECK(f.markdown() == "a\n");
 }
 
-TEST_CASE("Pasted rich text is normalised", "[editor]")
+TEST_CASE("Pasted content joins the text around it", "[editor]")
 {
-	Fixture f("start\n");
-	QTextCursor c(&f.doc);
-	c.movePosition(QTextCursor::End);
-	c.insertHtml(QStringLiteral("<p style='font-size:30px;color:red'>big <b>bold</b> " "<a href='https://x.org'>link</a></p><ul><li>one</li><li>two</li></ul>"));
-	f.editor.normalizeRange(0, f.doc.characterCount());
-	CHECK(f.markdown() == "startbig **bold** [link](https://x.org)\n\n- one\n- two\n");
+	Fixture f("start end\n");
+	f.cursorAt(5);
+	f.editor.pasteContent(markdown::parse("big **bold** [link](https://x.org)\n\n- one\n- two\n"));
+	CHECK(f.markdown() == "startbig **bold** [link](https://x.org)\n\n- one\n- two end\n");
+	f.editor.undo();
+	CHECK(f.markdown() == "start end\n");
+	CHECK(f.editor.cursor() == 5);
 }
 
-TEST_CASE("Decorations and word count", "[editor]")
+TEST_CASE("Pasted plain text", "[editor]")
+{
+	Fixture f("- item\n\n```\ncode\n```\n");
+	f.cursorAt(4);
+	f.editor.pasteText(" a\r\nb");
+	CHECK(f.markdown() == "- item a\n- b\n\n```\ncode\n```\n");
+	f.cursorAt(f.find("code"));
+	f.editor.pasteText("1\n2\n");
+	CHECK(f.markdown() == "- item a\n- b\n\n```\n1\n2\ncode\n```\n");
+}
+
+TEST_CASE("Copied content keeps its formatting", "[editor]")
+{
+	Fixture f("# Title\n\nsome **bold** text\n");
+	f.select(f.find("bold"), f.find(" text"));
+	CHECK(f.editor.selectedText() == "bold");
+	CHECK(markdown::serialize(f.editor.selectedContent()) == "**bold**\n");
+	f.editor.selectAll();
+	CHECK(markdown::serialize(f.editor.selectedContent()) == f.markdown());
+}
+
+TEST_CASE("Moving and deleting works on visible characters and words", "[editor]")
+{
+	// a letter with a combining accent, a family emoji and a flag
+	Fixture f("e\u0301x \U0001F468\u200D\U0001F469\u200D\U0001F467 \U0001F1E8\U0001F1FF\n");
+	CHECK(f.editor.characterRight(0) == 2);
+	CHECK(f.editor.characterRight(4) == 9);
+	CHECK(f.editor.characterRight(10) == 12);
+	f.cursorAt(9);
+	f.editor.backspace();
+	CHECK(f.editor.toPlainText() == "e\u0301x  \U0001F1E8\U0001F1FF");
+
+	Fixture words("jedna, dvě tři\n");
+	CHECK(words.editor.wordRight(0) == 5);
+	CHECK(words.editor.wordLeft(10) == 7);
+	words.cursorAt(10);
+	words.editor.backspace(true);
+	CHECK(words.markdown() == "jedna,  tři\n");
+}
+
+TEST_CASE("Deleting across blocks joins them", "[editor]")
+{
+	Fixture f("# Title\n\nbody\n\n> quote\n");
+	f.select(3, f.find("quote") + 2);
+	f.editor.removeSelection();
+	CHECK(f.markdown() == "# Titote\n");
+	f.editor.undo();
+	CHECK(f.markdown() == "# Title\n\nbody\n\n> quote\n");
+}
+
+TEST_CASE("Word count and list state", "[editor]")
 {
 	Fixture const f("> a b\n\n---\n\n```\nx\n```\n\n- [ ] t\n");
-	QCoreApplication::processEvents();
-	QStringList types;
-	for (const QVariant &v : f.editor.decorations())
-	{
-		types << v.toMap().value(QStringLiteral("type")).toString();
-	}
-	CHECK(types.contains(QStringLiteral("quote")));
-	CHECK(types.contains(QStringLiteral("rule")));
-	CHECK(types.contains(QStringLiteral("code")));
-	CHECK(types.contains(QStringLiteral("task")));
 	CHECK(f.editor.wordCount() == 4);
+	CHECK(f.editor.isTaskItemAt(f.find("t")));
+	CHECK_FALSE(f.editor.isTaskItemAt(0));
+}
+
+TEST_CASE("Typing is undone by words", "[editor]")
+{
+	Fixture f("");
+	f.type("one two");
+	f.editor.undo();
+	CHECK(f.editor.toPlainText() == "one ");
+	f.editor.undo();
+	CHECK(f.editor.toPlainText().empty());
+	f.editor.redo();
+	f.editor.redo();
+	CHECK(f.markdown() == "one two\n");
+	CHECK(f.editor.cursor() == 7);
 }
 
 TEST_CASE("Undo and redo keep the cursor where the edit was made", "[editor]")
@@ -315,32 +364,29 @@ TEST_CASE("Undo and redo keep the cursor where the edit was made", "[editor]")
 		std::function<void(Fixture &)> run;
 	};
 
-	using Style = EditorController::InlineStyle;
 	using List = EditorController::ListType;
 	// the caret is at the end of the selection
 	auto selectThree = [](Fixture &f)
 	{
-		if (f.editor.blockStartAt(f.cursorPos) == f.cursorPos)
-		{
-			f.cursorPos += 3;
-		}
-		f.select(f.cursorPos - 3, f.cursorPos);
+		const int start = f.editor.document().blockStart(f.editor.document().blockIndex(f.editor.cursor()));
+		const int to = f.editor.cursor() == start ? start + 3 : f.editor.cursor();
+		f.select(to - 3, to);
 	};
 	const std::vector<Step> steps{
 		{"heading", "target text", [](Fixture &f) { f.editor.setHeading(2); }},
-		{"bullet list", "target text", [](Fixture &f) { f.editor.toggleList(static_cast<int>(List::BulletList)); }},
+		{"bullet list", "target text", [](Fixture &f) { f.editor.toggleList(List::BulletList); }},
 		{"quote", "target text", [](Fixture &f) { f.editor.toggleQuote(); }},
 		{"code block", "target text", [](Fixture &f) { f.editor.toggleCodeBlock(); }},
 		{"separator", "target text", [](Fixture &f) { f.editor.insertRule(); }},
-		{"link", "target text", [](Fixture &f) { f.editor.setLink(QStringLiteral("example.com"), QStringLiteral("x")); }},
-		{"bold", "target text", [&](Fixture &f) { selectThree(f); f.editor.toggleStyle(static_cast<int>(Style::Bold)); }},
+		{"link", "target text", [](Fixture &f) { f.editor.setLink("example.com", "x"); }},
+		{"bold", "target text", [&](Fixture &f) { selectThree(f); f.editor.toggleStyle(style::kBold); }},
 		{"clear formatting", "strong", [&](Fixture &f) { selectThree(f); f.editor.clearFormatting(); }},
 		{"indent", "middle two", [](Fixture &f) { f.editor.indent(); }},
 		{"outdent", "middle two", [](Fixture &f) { f.editor.outdent(); }},
-		{"return in a list", "middle two", [](Fixture &f) { REQUIRE(f.editor.handleReturn(false)); }},
-		{"backspace in a list", "middle two", [](Fixture &f) { f.cursorPos = f.editor.blockStartAt(f.cursorPos); f.cursorAt(f.cursorPos); REQUIRE(f.editor.handleBackspace()); }},
-		{"normalize after paste", "strong", [](Fixture &f) { f.editor.normalizeRange(f.cursorPos, f.cursorPos); }},
-		{"check a task", "task", [](Fixture &f) { REQUIRE(f.editor.toggleTaskAt(f.cursorPos)); }},
+		{"return in a list", "middle two", [](Fixture &f) { f.editor.insertReturn(false); }},
+		{"backspace in a list", "middle two", [](Fixture &f) { f.cursorAt(f.editor.document().blockStart(f.editor.document().blockIndex(f.editor.cursor()))); f.editor.backspace(); }},
+		{"paste", "strong", [](Fixture &f) { f.editor.pasteText("x"); }},
+		{"check a task", "task", [](Fixture &f) { REQUIRE(f.editor.toggleTaskAt(f.editor.cursor())); }},
 	};
 	const bool atStart = GENERATE(false, true);
 	for (const Step &step : steps)
@@ -348,49 +394,87 @@ TEST_CASE("Undo and redo keep the cursor where the edit was made", "[editor]")
 		CAPTURE(step.name, atStart);
 		Fixture f("start\n\n- first one\n- first two\n\ntarget text\n\n**strong**\n\n- [ ] task\n\nbetween\n\n- middle one\n- middle two\n\nmore\n\n1. last one\n2. last two\n\nend\n");
 		const std::string before = f.markdown();
-		QTextCursor const found = f.doc.find(QString::fromLatin1(step.block));
-		REQUIRE_FALSE(found.isNull());
-		f.cursorPos = atStart ? found.selectionStart() : found.position();
-		f.cursorAt(f.cursorPos);
+		const int found = f.find(step.block);
+		f.cursorAt(atStart ? found : found + static_cast<int>(std::string(step.block).size()));
+		int cursor = f.editor.cursor();
+		const Connection moved = f.editor.selectionChanged.connect(
+			[&]
+			{
+				if (f.markdown() == before)
+				{
+					cursor = f.editor.cursor(); // where the step really started
+				}
+			}
+		);
 		step.run(f);
 		const std::string after = f.markdown();
-		if (!f.doc.isUndoAvailable())
+		const int cursorAfter = f.editor.cursor();
+		if (!f.editor.canUndo())
 		{
 			continue; // nothing changed, nothing to undo
 		}
-		QTextCursor cursor(&f.doc);
-		f.doc.undo(&cursor);
+		f.editor.undo();
 		CHECK(f.markdown() == before);
-		CHECK(cursor.position() == f.cursorPos);
-		f.doc.redo(&cursor);
+		CHECK(f.editor.cursor() == cursor);
+		f.editor.redo();
 		CHECK(f.markdown() == after);
-		// a new separator puts the caret after it, at most the line and two separators away
-		CHECK(std::abs(cursor.position() - f.cursorPos) <= 13);
+		CHECK(f.editor.cursor() == cursorAfter);
 	}
 }
 
 TEST_CASE("Undoing a markdown shortcut keeps the cursor in its line", "[editor]")
 {
 	Fixture f("- first\n\ntarget\n\n- last\n\nend\n");
-	f.cursorPos = f.doc.find(QStringLiteral("target")).selectionStart();
-	const int start = f.cursorPos;
-	f.type(QStringLiteral("# "));
+	const int start = f.find("target");
+	f.cursorAt(start);
+	f.type("# ");
 	CHECK(f.markdown() == "- first\n\n# target\n\n- last\n\nend\n");
-	QTextCursor cursor(&f.doc);
-	f.doc.undo(&cursor);
-	CHECK(cursor.position() == start + 2);
+	f.editor.undo();
+	CHECK(f.editor.cursor() == start + 2);
 }
 
 TEST_CASE("Undoing return on an empty list item keeps the cursor there", "[editor]")
 {
 	Fixture f("- one\n- two\n\nafter\n\n- last\n");
-	f.cursorPos = f.doc.find(QStringLiteral("two")).position();
-	f.cursorAt(f.cursorPos);
-	REQUIRE(f.editor.handleReturn(false));
-	const int empty = ++f.cursorPos;
-	f.cursorAt(empty);
-	REQUIRE(f.editor.handleReturn(false));
-	QTextCursor cursor(&f.doc);
-	f.doc.undo(&cursor);
-	CHECK(cursor.position() == empty);
+	f.cursorAt(f.find("two") + 3);
+	f.editor.insertReturn(false);
+	const int empty = f.editor.cursor();
+	f.editor.insertReturn(false);
+	f.editor.undo();
+	CHECK(f.editor.cursor() == empty);
+}
+
+TEST_CASE("Pasted rich text becomes clean Markdown", "[editor]")
+{
+	const auto pasted = [](const std::string &html)
+	{
+		EditorController editor;
+		editor.loadMarkdown("");
+		editor.pasteContent(editor::fromHtml(html));
+		return editor.toMarkdown();
+	};
+	CHECK(pasted("<h2>Title</h2><p>Some <b>bold</b> and\n <i>italic</i> &amp; <a href=\"https://example.com\">link</a></p>") == "## Title\n\nSome **bold** and *italic* & [link](https://example.com)\n");
+	CHECK(pasted("<ul><li>one<ul><li>nested</li></ul></li><li>two</li></ul>") == "- one\n  - nested\n- two\n");
+	CHECK(pasted("<ol><li><p>one</p></li><li><p>two</p></li></ol>") == "1. one\n2. two\n");
+	CHECK(pasted("<pre><code>a &lt; b\n  c</code></pre>") == "```\na < b\n  c\n```\n");
+	CHECK(pasted("<blockquote><p>quoted</p></blockquote><hr><p>end</p>") == "> quoted\n\n---\n\nend\n");
+	CHECK(pasted("<html><head><style>p { color: red }</style></head><body><!--StartFragment--><span style=\"font-weight:700\">x</span><script>bad()</script><!--EndFragment--></body></html>") == "**x**\n");
+	CHECK(editor::fromHtml("<div> </div>").blocks.empty());
+	// broken input must not crash or hang
+	for (const char *broken : {"<", "<a", "<a href=", "<a href=\"x", "&#", "&#x110000;", "<!--", "<li>x</ul></ul>", "</b>"})
+	{
+		CHECK_NOTHROW(editor::fromHtml(broken));
+	}
+}
+
+TEST_CASE("Copied formatting survives the way through HTML", "[editor]")
+{
+	const std::string markdown = "# Title\n\nSome **bold** `code` [link](https://example.com)\n\n- a\n  - b\n- c\n\n1. one\n2. two\n\n- [x] done\n- [ ] open\n\n> quoted\n\n```\nx < y\n\nz\n```\n\nend\n";
+	EditorController source;
+	source.loadMarkdown(markdown);
+	source.selectAll();
+	EditorController target;
+	target.loadMarkdown("");
+	target.pasteContent(editor::fromHtml(editor::toHtml(source.selectedContent())));
+	CHECK(target.toMarkdown() == source.toMarkdown());
 }

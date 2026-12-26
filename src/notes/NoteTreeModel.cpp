@@ -1,6 +1,6 @@
 #include "notes/NoteTreeModel.h"
-#include <QDir>
-#include <QFileInfo>
+#include "base/Text.h"
+#include "platform/Paths.h"
 #include <algorithm>
 #include <functional>
 
@@ -8,33 +8,20 @@ namespace sn
 {
 	namespace
 	{
-		QString toQString(const std::filesystem::path &path)
+		std::string fromPath(const std::filesystem::path &path)
 		{
-			return QDir::fromNativeSeparators(QString::fromStdString(notes::pathToUtf8(path)));
+			return paths::clean(notes::pathToUtf8(path));
 		}
 
-		std::filesystem::path toPath(const QString &path)
+		std::filesystem::path toPath(const std::string &path)
 		{
-			return notes::pathFromUtf8(path.toStdString());
+			return notes::pathFromUtf8(path);
 		}
 
-		QString displayFolder(const QString &folder)
+		bool contains(const std::vector<std::string> &list, const std::string &value)
 		{
-			const QString home = QDir::homePath();
-			if (folder == home)
-			{
-				return QStringLiteral("~");
-			}
-			if (folder.startsWith(home + QLatin1Char('/')))
-			{
-				return QStringLiteral("~") + folder.mid(home.size());
-			}
-			return QDir::toNativeSeparators(folder);
+			return std::find(list.begin(), list.end(), value) != list.end();
 		}
-
-		const QString kSectionPinned = QStringLiteral("pinned");
-		const QString kSectionExternal = QStringLiteral("external");
-		const QString kSectionNotes = QStringLiteral("notes");
 
 		int countNotes(const std::vector<notes::NoteEntry> &entries)
 		{
@@ -47,68 +34,7 @@ namespace sn
 		}
 	}
 
-	NoteTreeModel::NoteTreeModel(QObject *parent): QAbstractListModel(parent) {}
-
-	int NoteTreeModel::rowCount(const QModelIndex &parent) const
-	{
-		return parent.isValid() ? 0 : static_cast<int>(m_rows.size());
-	}
-
-	QVariant NoteTreeModel::data(const QModelIndex &index, int role) const
-	{
-		if (!index.isValid() || index.row() < 0 || index.row() >= rowCount())
-		{
-			return {};
-		}
-		const Row &row = m_rows[static_cast<std::size_t>(index.row())];
-		switch (role)
-		{
-			case Qt::DisplayRole:
-			case kNameRole:
-				return row.name;
-			case kPathRole:
-				return row.path;
-			case kIsFolderRole:
-				return row.isFolder;
-			case kDepthRole:
-				return row.depth;
-			case kExpandedRole:
-				return row.isFolder && m_expanded.contains(row.path);
-			case kHasChildrenRole:
-				return row.hasChildren;
-			case kSubtitleRole:
-				return row.subtitle;
-			case kPlainTextRole:
-				return row.plainText;
-			case kPinnedRole:
-				return row.pinned;
-			case kExternalRole:
-				return row.external;
-			case kSectionRole:
-				return row.section;
-			default:
-				return {};
-		}
-	}
-
-	QHash<int, QByteArray> NoteTreeModel::roleNames() const
-	{
-		return {
-			{kNameRole, "name"},
-			{kPathRole, "path"},
-			{kIsFolderRole, "isFolder"},
-			{kDepthRole, "depth"},
-			{kExpandedRole, "expanded"},
-			{kHasChildrenRole, "hasChildren"},
-			{kSubtitleRole, "subtitle"},
-			{kPlainTextRole, "plainText"},
-			{kPinnedRole, "pinned"},
-			{kExternalRole, "external"},
-			{kSectionRole, "section"}
-		};
-	}
-
-	void NoteTreeModel::setTree(const QString &root, std::vector<notes::NoteEntry> tree)
+	void NoteTreeModel::setTree(const std::string &root, std::vector<notes::NoteEntry> tree)
 	{
 		m_root = root;
 		m_tree = std::move(tree);
@@ -116,13 +42,13 @@ namespace sn
 		rebuild();
 	}
 
-	void NoteTreeModel::setExternal(const QStringList &paths)
+	void NoteTreeModel::setExternal(const std::vector<std::string> &paths)
 	{
 		m_external = paths;
 		rebuild();
 	}
 
-	void NoteTreeModel::setPinned(const QStringList &paths)
+	void NoteTreeModel::setPinned(const std::vector<std::string> &paths)
 	{
 		m_pinned = paths;
 		rebuild();
@@ -130,17 +56,17 @@ namespace sn
 
 	bool NoteTreeModel::hasSections() const
 	{
-		return std::any_of(m_rows.begin(), m_rows.end(), [](const Row &row) { return row.section == kSectionPinned || row.section == kSectionExternal; });
+		return std::any_of(m_rows.begin(), m_rows.end(), [](const Row &row) { return row.section == Section::Pinned || row.section == Section::External; });
 	}
 
-	QStringList NoteTreeModel::visiblePinned() const
+	std::vector<std::string> NoteTreeModel::visiblePinned() const
 	{
-		QStringList paths;
+		std::vector<std::string> paths;
 		for (const Row &row : m_rows)
 		{
-			if (row.section == kSectionPinned)
+			if (row.section == Section::Pinned)
 			{
-				paths << row.path;
+				paths.push_back(row.path);
 			}
 		}
 		return paths;
@@ -157,7 +83,7 @@ namespace sn
 		rebuild();
 	}
 
-	void NoteTreeModel::setFilter(const QString &filter)
+	void NoteTreeModel::setFilter(const std::string &filter)
 	{
 		if (filter == m_filter)
 		{
@@ -165,27 +91,26 @@ namespace sn
 		}
 		m_filter = filter;
 		rebuild();
-		emit filterChanged();
 	}
 
-	QStringList NoteTreeModel::expandedFolders() const
+	std::vector<std::string> NoteTreeModel::expandedFolders() const
 	{
-		return QStringList(m_expanded.begin(), m_expanded.end());
+		return std::vector<std::string>(m_expanded.begin(), m_expanded.end());
 	}
 
-	void NoteTreeModel::setExpandedFolders(const QStringList &folders)
+	void NoteTreeModel::setExpandedFolders(const std::vector<std::string> &folders)
 	{
-		m_expanded = QSet<QString>(folders.begin(), folders.end());
+		m_expanded = std::set<std::string>(folders.begin(), folders.end());
 		rebuild();
 	}
 
-	bool NoteTreeModel::isTreeNote(const QString &path) const
+	bool NoteTreeModel::isTreeNote(const std::string &path) const
 	{
 		std::function<bool(const std::vector<notes::NoteEntry> &)> find = [&](const auto &entries)
 		{
 			for (const auto &entry : entries)
 			{
-				if (entry.isFolder ? find(entry.children) : toQString(entry.path) == path)
+				if (entry.isFolder ? find(entry.children) : fromPath(entry.path) == path)
 				{
 					return true;
 				}
@@ -198,20 +123,20 @@ namespace sn
 	NoteTreeModel::Row NoteTreeModel::noteRow(const std::filesystem::path &path, bool external) const
 	{
 		Row row;
-		row.path = toQString(path);
-		row.name = QString::fromStdString(notes::NoteManager::displayName(path));
+		row.path = fromPath(path);
+		row.name = notes::NoteManager::displayName(path);
 		row.plainText = notes::NoteManager::isPlainTextFile(path);
-		row.pinned = m_pinned.contains(row.path);
+		row.pinned = contains(m_pinned, row.path);
 		row.external = external;
-		const QString folder = QFileInfo(row.path).path();
+		const std::string folder = paths::parent(row.path);
 		if (external)
 		{
-			row.subtitle = displayFolder(folder);
+			row.subtitle = paths::display(folder);
 		}
 		else
 		{
-			const QString relative = QDir(m_root).relativeFilePath(folder);
-			row.subtitle = relative == QLatin1String(".") ? QString() : relative;
+			const std::string relative = paths::relative(folder, m_root);
+			row.subtitle = relative == "." ? std::string() : relative;
 		}
 		return row;
 	}
@@ -219,14 +144,14 @@ namespace sn
 	std::vector<NoteTreeModel::Row> NoteTreeModel::buildRows() const
 	{
 		std::vector<Row> rows;
-		const QString needle = m_filter.trimmed();
+		const std::string needle = text::trimmed(m_filter);
 
-		if (!needle.isEmpty())
+		if (!needle.empty())
 		{
 			auto consider = [&](const std::filesystem::path &path, bool external)
 			{
-				const QString name = QString::fromStdString(notes::NoteManager::displayName(path));
-				if (name.contains(needle, Qt::CaseInsensitive))
+				const std::string name = notes::NoteManager::displayName(path);
+				if (text::containsIgnoreCase(name, needle))
 				{
 					rows.push_back(noteRow(path, external));
 				}
@@ -246,32 +171,32 @@ namespace sn
 				}
 			};
 			collect(m_tree);
-			for (const QString &path : m_external)
+			for (const std::string &path : m_external)
 			{
 				consider(toPath(path), true);
 			}
 			std::stable_sort(rows.begin(), rows.end(),
 				[&](const Row &a, const Row &b)
 				{
-					const bool as = a.name.startsWith(needle, Qt::CaseInsensitive);
-					const bool bs = b.name.startsWith(needle, Qt::CaseInsensitive);
+					const bool as = text::startsWithIgnoreCase(a.name, needle);
+					const bool bs = text::startsWithIgnoreCase(b.name, needle);
 					if (as != bs)
 					{
 						return as;
 					}
-					return a.name.compare(b.name, Qt::CaseInsensitive) < 0;
+					return text::compareIgnoreCase(a.name, b.name) < 0;
 				}
 			);
 			return rows;
 		}
 
-		for (const QString &path : m_pinned)
+		for (const std::string &path : m_pinned)
 		{
-			const bool external = m_external.contains(path);
+			const bool external = contains(m_external, path);
 			if (external || isTreeNote(path))
 			{
 				Row row = noteRow(toPath(path), external);
-				row.section = kSectionPinned;
+				row.section = Section::Pinned;
 				rows.push_back(row);
 			}
 		}
@@ -281,19 +206,19 @@ namespace sn
 			for (const auto &entry : entries)
 			{
 				Row row;
-				row.path = toQString(entry.path);
-				if (!entry.isFolder && m_pinned.contains(row.path))
+				row.path = fromPath(entry.path);
+				if (!entry.isFolder && contains(m_pinned, row.path))
 				{
 					continue; // listed at the top
 				}
-				row.name = QString::fromStdString(entry.name);
+				row.name = entry.name;
 				row.isFolder = entry.isFolder;
 				row.depth = depth;
-				row.hasChildren = !entry.children.empty();
+				row.expanded = entry.isFolder && m_expanded.contains(row.path);
 				row.plainText = !entry.isFolder && notes::NoteManager::isPlainTextFile(entry.path);
-				row.section = kSectionNotes;
+				row.section = Section::Notes;
 				rows.push_back(row);
-				if (entry.isFolder && m_expanded.contains(row.path))
+				if (row.expanded)
 				{
 					walk(entry.children, depth + 1);
 				}
@@ -301,12 +226,12 @@ namespace sn
 		};
 		walk(m_tree, 0);
 
-		for (const QString &path : m_external)
+		for (const std::string &path : m_external)
 		{
-			if (!m_pinned.contains(path))
+			if (!contains(m_pinned, path))
 			{
 				Row row = noteRow(toPath(path), true);
-				row.section = kSectionExternal;
+				row.section = Section::External;
 				rows.push_back(row);
 			}
 		}
@@ -315,76 +240,20 @@ namespace sn
 
 	void NoteTreeModel::rebuild()
 	{
-		std::vector<Row> rows = buildRows();
-		if (rows == m_rows)
-		{
-			if (!m_rows.empty())
-			{
-				emit dataChanged(index(0), index(rowCount() - 1), {kExpandedRole});
-			}
-			emit countChanged();
-			return;
-		}
-		beginResetModel();
-		m_rows = std::move(rows);
-		endResetModel();
-		emit countChanged();
+		m_rows = buildRows();
+		changed.emit();
 	}
 
 	void NoteTreeModel::toggleExpanded(int row)
 	{
-		if (row < 0 || row >= rowCount() || !m_rows[static_cast<std::size_t>(row)].isFolder)
+		if (row >= 0 && row < rowCount() && m_rows[static_cast<std::size_t>(row)].isFolder)
 		{
-			return;
+			const std::string folder = m_rows[static_cast<std::size_t>(row)].path;
+			setExpanded(folder, !m_expanded.contains(folder));
 		}
-		const Row folder = m_rows[static_cast<std::size_t>(row)];
-		const bool expanding = !m_expanded.contains(folder.path);
-
-		if (!m_filter.isEmpty())
-		{
-			setExpanded(folder.path, expanding);
-			return;
-		}
-
-		if (expanding)
-		{
-			m_expanded.insert(folder.path);
-			std::vector<Row> rows = buildRows();
-			const int added = static_cast<int>(rows.size() - m_rows.size());
-			if (added > 0)
-			{
-				beginInsertRows(QModelIndex(), row + 1, row + added);
-				m_rows = std::move(rows);
-				endInsertRows();
-			}
-			else
-			{
-				m_rows = std::move(rows);
-			}
-		}
-		else
-		{
-			m_expanded.remove(folder.path);
-			std::vector<Row> rows = buildRows();
-			const int removed = static_cast<int>(m_rows.size() - rows.size());
-			if (removed > 0)
-			{
-				beginRemoveRows(QModelIndex(), row + 1, row + removed);
-				m_rows = std::move(rows);
-				endRemoveRows();
-			}
-			else
-			{
-				m_rows = std::move(rows);
-			}
-		}
-		const QModelIndex idx = index(row);
-		emit dataChanged(idx, idx, {kExpandedRole});
-		emit countChanged();
-		emit expandedFoldersChanged();
 	}
 
-	void NoteTreeModel::setExpanded(const QString &folder, bool expanded)
+	void NoteTreeModel::setExpanded(const std::string &folder, bool expanded)
 	{
 		const bool has = m_expanded.contains(folder);
 		if (has == expanded)
@@ -397,37 +266,37 @@ namespace sn
 		}
 		else
 		{
-			m_expanded.remove(folder);
+			m_expanded.erase(folder);
 		}
 		rebuild();
-		emit expandedFoldersChanged();
+		expandedFoldersChanged.emit();
 	}
 
-	void NoteTreeModel::reveal(const QString &path)
+	void NoteTreeModel::reveal(const std::string &path)
 	{
-		if (m_root.isEmpty() || m_pinned.contains(path) || m_external.contains(path))
+		if (m_root.empty() || contains(m_pinned, path) || contains(m_external, path))
 		{
 			return;
 		}
-		bool changed = false;
-		QString dir = QFileInfo(path).path();
-		while (dir.startsWith(m_root) && dir.size() > m_root.size())
+		bool opened = false;
+		std::string dir = paths::parent(path);
+		while (dir != m_root && paths::isUnder(dir, m_root))
 		{
 			if (!m_expanded.contains(dir))
 			{
 				m_expanded.insert(dir);
-				changed = true;
+				opened = true;
 			}
-			dir = QFileInfo(dir).path();
+			dir = paths::parent(dir);
 		}
-		if (changed)
+		if (opened)
 		{
 			rebuild();
-			emit expandedFoldersChanged();
+			expandedFoldersChanged.emit();
 		}
 	}
 
-	int NoteTreeModel::rowOf(const QString &path) const
+	int NoteTreeModel::rowOf(const std::string &path) const
 	{
 		for (std::size_t i = 0; i < m_rows.size(); ++i)
 		{
@@ -439,31 +308,31 @@ namespace sn
 		return -1;
 	}
 
-	QString NoteTreeModel::firstNote() const
+	std::string NoteTreeModel::firstNote() const
 	{
 		const std::vector<Row> rows = buildRows();
 		for (const Row &row : rows)
 		{
-			if (row.section == kSectionPinned)
+			if (row.section == Section::Pinned)
 			{
 				return row.path;
 			}
 		}
-		std::function<QString(const std::vector<notes::NoteEntry> &)> find = [&](const auto &entries) -> QString
+		std::function<std::string(const std::vector<notes::NoteEntry> &)> find = [&](const auto &entries) -> std::string
 		{
 			// notes at this level first, then folders
 			for (const auto &entry : entries)
 			{
 				if (!entry.isFolder)
 				{
-					return toQString(entry.path);
+					return fromPath(entry.path);
 				}
 			}
 			for (const auto &entry : entries)
 			{
 				if (entry.isFolder)
 				{
-					if (QString found = find(entry.children); !found.isEmpty())
+					if (const std::string found = find(entry.children); !found.empty())
 					{
 						return found;
 					}
@@ -471,13 +340,13 @@ namespace sn
 			}
 			return {};
 		};
-		if (QString found = find(m_tree); !found.isEmpty())
+		if (const std::string found = find(m_tree); !found.empty())
 		{
 			return found;
 		}
 		for (const Row &row : rows)
 		{
-			if (row.section == kSectionExternal)
+			if (row.section == Section::External)
 			{
 				return row.path; // only files from elsewhere are left
 			}

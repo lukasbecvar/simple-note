@@ -40,7 +40,7 @@ Options:
       --                    Pass remaining arguments directly to cmake
   -h, --help                Show this help
 
-By default, Docker is used automatically when the host has no Qt 6 development files.
+By default, Docker is used automatically when the host has no SDL3, FreeType, HarfBuzz and Fontconfig development files.
 
 Examples:
   ./package.sh                 # DEB and RPM (Docker when host deps are missing)
@@ -61,14 +61,9 @@ need_value() {
     fi
 }
 
-host_has_qt() {
-    local dir
-    for dir in /usr/lib/*/cmake /usr/lib64/cmake /usr/lib/cmake /usr/local/lib/cmake $(tr ":" " " <<<"${CMAKE_PREFIX_PATH:-}"); do
-        if [[ -f "$dir/Qt6Quick/Qt6QuickConfig.cmake" || -f "$dir/lib/cmake/Qt6Quick/Qt6QuickConfig.cmake" ]]; then
-            return 0
-        fi
-    done
-    return 1
+host_has_libraries() {
+    # development files of the libraries the application needs
+    command -v pkg-config >/dev/null 2>&1 && pkg-config --exists sdl3 freetype2 harfbuzz fontconfig
 }
 
 while (($#)); do
@@ -113,7 +108,7 @@ fi
 if [[ -n "${SIMPLENOTE_IN_DOCKER:-}" || -f /.dockerenv ]]; then
     DOCKER=0
 elif [[ "$DOCKER" == "auto" ]]; then
-    if host_has_qt; then
+    if host_has_libraries; then
         DOCKER=0
     elif command -v docker >/dev/null 2>&1; then
         DOCKER=1
@@ -146,7 +141,7 @@ if ((DOCKER)); then
     for gen in "${PACKAGE_GENERATORS[@]}"; do
         case "$gen" in
             DEB)
-                image="simple-note-build-debian"
+                image="simple-note-build-native"
                 dockerfile="docker/debian.Dockerfile"
                 ;;
             RPM)
@@ -250,8 +245,7 @@ printf '==> Building\n'
 
 if ((RUN_TESTS)); then
     printf '==> Testing\n'
-    QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
-        ctest --test-dir "$BUILD_DIR" --output-on-failure
+    ctest --test-dir "$BUILD_DIR" --output-on-failure
 fi
 
 mkdir -p "$PACKAGE_DIR"

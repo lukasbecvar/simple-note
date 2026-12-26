@@ -5,7 +5,7 @@ Your notes stay as plain `.md` files in a folder you choose: no account, no clou
 - **Plain files.** Notes and folders map 1:1 to files and folders. Other editors, sync tools and Git all work alongside.
 - **Safe saving.** Notes are saved automatically and written atomically (temporary file, then rename). If another
   program changes the open note, Simple Note reloads it, or asks you what to do if you have unsaved edits.
-- **Small and native.** C++20 and Qt Quick, without Electron or a web view.
+- **Small and native.** C++20 with its own user interface, without Qt, Electron or a web view.
 
 ## Preview
 ![preview](.github/assets/preview.png)
@@ -44,10 +44,10 @@ Your notes stay as plain `.md` files in a folder you choose: no account, no clou
 | Ctrl+S | Save now (saving is automatic anyway) |
 
 ## Building
-Requirements: CMake 3.21+, a C++20 compiler (GCC 12+, Clang 15+, MSVC 2022), Qt 6.8+ with the Qt Quick,
-Quick Controls 2 and Quick Dialogs modules. cmark-gfm and Catch2 are downloaded and built automatically by CMake.
+Requirements: CMake 3.21+ and a C++20 compiler (GCC 12+, Clang 15+, MSVC 2022). On Linux also the development files of
+FreeType, HarfBuzz and Fontconfig. CMake downloads and builds cmark-gfm, and also SDL3 and Catch2 when the system does not have them.
 ### Linux
-`build.sh` builds a native binary against the system Qt. When the host has no Qt 6 development files,
+`build.sh` builds a native binary against the system libraries. When the host does not have their development files,
 it builds inside Docker (`docker/debian.Dockerfile`, Ubuntu 26.04), so nothing has to be installed on the host:
 ```sh
 ./build.sh                 # Release build + tests  ->  build/src/simple-note
@@ -72,11 +72,11 @@ Common options:
 ./package.sh --docker -p RPM            # Fedora image       -> dist/simple-note-<version>-1.x86_64.rpm
 ./package.sh --docker --version 1.0.0   # both
 ```
-The packages use the distribution's Qt and depend on its Qt 6 packages.
+The packages use the distribution's SDL3, FreeType, HarfBuzz and Fontconfig.
 ### Windows
-With Qt for MSVC 2022 installed, from a Developer PowerShell:
+From a Developer PowerShell with Visual Studio 2022, all libraries are downloaded and linked statically:
 ```powershell
-cmake --preset windows-release -DCMAKE_PREFIX_PATH=C:\Qt\6.8.3\msvc2022_64
+cmake --preset windows-release
 cmake --build --preset windows-release
 ctest --preset windows-release
 ```
@@ -88,27 +88,29 @@ Mainly for development and automated checks:
 --open <note>         open a note (path relative to the notes folder)
 --screenshot <file>   save a screenshot of the window and quit
 ```
-For example, `QT_QPA_PLATFORM=offscreen simple-note --config /tmp/s.ini --notes-dir ~/notes --screenshot shot.png`.
+For example, `simple-note --config /tmp/s.ini --notes-dir ~/notes --screenshot shot.png`. A screenshot needs no display.
 
 ## Architecture
 ```
 src/
-  markdown/    Markdown <-> flat document model (cmark-gfm parser, own serializer). Plain C++, no Qt.
+  base/        Signals, event loop with timers, UTF-8 text, log.
+  markdown/    Markdown <-> flat document model (cmark-gfm parser, own serializer).
   notes/       Note files and folders: atomic writes, scanning, create/rename/move/delete (std::filesystem),
-               plus the sidebar list model (Qt).
-  editor/      Model <-> QTextDocument bridge and the EditorController (formatting commands, key handling).
+               plus the sidebar list model.
+  editor/      Text document with undo, HTML for the clipboard and the EditorController (formatting commands).
   filesystem/  Watches the notes folder and the open note for external changes.
-  settings/    QSettings wrapper.
+  settings/    INI file with the settings.
   core/        AppController (ties everything together: autosave, conflicts) and application start-up.
-ui/            QML user interface (theme, components, editor, dialogs). No application logic.
-tests/         Catch2 tests, including an end-to-end test that types into the real QML window.
+  graphics/    Software renderer: canvas, icons, fonts (FreeType) and text layout (HarfBuzz).
+  ui/          Widgets, editor view, sidebar, dialogs and the main window. Knows nothing about the windowing system.
+  platform/    Paths, trash and the SDL3 window (input, clipboard, system dialogs).
+tests/         Catch2 tests, including end-to-end tests that type into the main window without a display.
 ```
-The editor works with Qt's `QTextDocument`, which the QML `TextEdit` renders. Each block stores its
-*meaning* (heading level, list kind and level, quote depth, checklist state, …) as format properties,
-and all visual formatting is derived from that. Saving reads the semantics back into the flat model
-and serializes it, so whatever is on screen maps directly to clean Markdown.
-The Markdown model, parser, serializer and file management do not depend on Qt Quick, which keeps the
-path open for an Android front end.
+The editor keeps the note as a list of blocks. Each block stores its *meaning* (heading level, list kind and level,
+quote depth, checklist state, …) and its styled text, and all visual formatting is derived from that. Saving serializes
+the blocks, so whatever is on screen maps directly to clean Markdown.
+The interface is drawn into a bitmap and reaches the system through the small `ui::Host` interface, which keeps the
+path open for another front end.
 
 ## Releases
 Creating a GitHub release (e.g. tag `v1.0.0`) runs four workflows, each of which builds, tests and attaches
@@ -118,8 +120,8 @@ and then only upload the files as workflow artifacts.
 |---|---|
 | `distribute-release-debian.yml` | `.deb` (Ubuntu 26.04, via `package.sh`) |
 | `distribute-release-fedora.yml` | `.rpm` (Fedora, via `package.sh`) |
-| `distribute-release-appimage.yml` | AppImage with Qt 6.8.3 bundled (built only here, never locally) |
-| `distribute-release-windows.yml` | ZIP with all Qt DLLs and the Visual C++ runtime |
+| `distribute-release-appimage.yml` | AppImage (built only here, never locally) |
+| `distribute-release-windows.yml` | ZIP with the application and the Visual C++ runtime |
 `tests.yml` builds and tests every push on Linux (`./build.sh --docker --werror`) and Windows.
 
 ## License

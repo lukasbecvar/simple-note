@@ -1,141 +1,110 @@
 #pragma once
-#include "editor/TextDocumentBridge.h"
-#include <QObject>
-#include <QPointer>
-#include <QString>
-#include <QTextCharFormat>
-#include <QVariantList>
+#include "base/Signal.h"
+#include "editor/TextDocument.h"
 #include <functional>
-
-class QTextDocument;
-class QQuickTextDocument;
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
 
 namespace sn::editor
 {
-	class EditorController : public QObject
+	class EditorController
 	{
-			Q_OBJECT
-			Q_PROPERTY(bool bold READ bold NOTIFY formatChanged)
-			Q_PROPERTY(bool italic READ italic NOTIFY formatChanged)
-			Q_PROPERTY(bool underline READ underline NOTIFY formatChanged)
-			Q_PROPERTY(bool strikethrough READ strikethrough NOTIFY formatChanged)
-			Q_PROPERTY(bool inlineCode READ inlineCode NOTIFY formatChanged)
-			Q_PROPERTY(QString link READ link NOTIFY formatChanged)
-			Q_PROPERTY(int headingLevel READ headingLevel NOTIFY formatChanged)
-			Q_PROPERTY(int listKind READ listKind NOTIFY formatChanged)
-			Q_PROPERTY(bool quote READ quote NOTIFY formatChanged)
-			Q_PROPERTY(bool codeBlock READ codeBlock NOTIFY formatChanged)
-			Q_PROPERTY(QVariantList decorations READ decorations NOTIFY decorationsChanged)
-			Q_PROPERTY(int wordCount READ wordCount NOTIFY statisticsChanged)
-			Q_PROPERTY(bool plainText READ plainText NOTIFY plainTextChanged)
-
 		public:
 			enum class ListType
 			{
-				NoList = 0,
-				BulletList = 1,
-				NumberedList = 2,
-				CheckList = 3
+				NoList,
+				BulletList,
+				NumberedList,
+				CheckList
 			};
-			Q_ENUM(ListType)
 
-		public:
-			enum class InlineStyle
-			{
-				Bold = static_cast<int>(markdown::style::kBold),
-				Italic = static_cast<int>(markdown::style::kItalic),
-				Strikethrough = static_cast<int>(markdown::style::kStrike),
-				Underline = static_cast<int>(markdown::style::kUnderline),
-				Code = static_cast<int>(markdown::style::kCode),
-			};
-			Q_ENUM(InlineStyle)
-
-		public:
-			explicit EditorController(QObject *parent = nullptr);
-			Q_INVOKABLE void attach(QQuickTextDocument *document);
-			void setDocument(QTextDocument *document);
-			QTextDocument *document() const { return m_document; }
-			void loadMarkdown(const QString &markdown);
-			QString toMarkdown() const;
-			void loadPlainText(const QString &text);
-			QString toPlainText() const;
-			QString text() const;
+			const TextDocument &document() const { return m_document; }
+			void loadMarkdown(std::string_view markdown);
+			std::string toMarkdown() const;
+			void loadPlainText(std::string_view text);
+			std::string toPlainText() const;
+			// content the way it is saved
+			std::string text() const;
 			bool plainText() const { return m_plainText; }
-			Q_INVOKABLE void setSelection(int cursorPosition, int selectionStart, int selectionEnd);
-			Q_INVOKABLE void toggleStyle(int style);
-			Q_INVOKABLE void setHeading(int level);
-			Q_INVOKABLE void toggleList(int type);
-			Q_INVOKABLE void toggleQuote();
-			Q_INVOKABLE void toggleCodeBlock();
-			Q_INVOKABLE void insertRule();
-			Q_INVOKABLE void setLink(const QString &url, const QString &text = QString());
-			Q_INVOKABLE void removeLink();
-			Q_INVOKABLE void indent();
-			Q_INVOKABLE void outdent();
-			Q_INVOKABLE void clearFormatting();
-			Q_INVOKABLE bool handleReturn(bool shift);
-			Q_INVOKABLE bool handleBackspace();
-			Q_INVOKABLE bool handleTab(bool shift);
-			Q_INVOKABLE bool toggleTaskAt(int position);
-			Q_INVOKABLE bool isTaskItemAt(int position) const;
-			Q_INVOKABLE int blockStartAt(int position) const;
-			Q_INVOKABLE void normalizeRange(int from, int to);
-			bool bold() const { return m_currentStyle & markdown::style::kBold; }
-			bool italic() const { return m_currentStyle & markdown::style::kItalic; }
-			bool underline() const { return m_currentStyle & markdown::style::kUnderline; }
-			bool strikethrough() const { return m_currentStyle & markdown::style::kStrike; }
-			bool inlineCode() const { return m_currentStyle & markdown::style::kCode; }
-			QString link() const { return m_currentLink; }
-			int headingLevel() const { return m_currentBlock.kind == markdown::BlockKind::Heading ? m_currentBlock.headingLevel : 0; }
-			int listKind() const;
-			bool quote() const { return m_currentBlock.quoteDepth > 0; }
-			bool codeBlock() const { return m_currentBlock.kind == markdown::BlockKind::CodeBlock; }
-			QVariantList decorations() const { return m_decorations; }
-			int wordCount() const { return m_wordCount; }
-			const EditorTheme &theme() const { return m_theme; }
 
-		signals:
-			void contentModified();
-			void documentChanged();
-			void formatChanged();
-			void decorationsChanged();
-			void statisticsChanged();
-			void plainTextChanged();
+			const Selection &selection() const { return m_selection; }
+			int cursor() const { return m_selection.cursor; }
+			int selectionStart() const;
+			int selectionEnd() const;
+			bool hasSelection() const { return m_selection.cursor != m_selection.anchor; }
+			std::string selectedText() const;
+			markdown::Document selectedContent() const;
+			void setCursor(int position, bool keepAnchor = false);
+			void select(int anchor, int cursor);
+			void selectAll();
+			void selectWordAt(int position);
+			void selectBlockAt(int position);
+			int characterLeft(int position) const;
+			int characterRight(int position) const;
+			int wordLeft(int position) const;
+			int wordRight(int position) const;
+
+			void typeText(std::string_view text);
+			void pasteText(std::string_view text);
+			void pasteContent(const markdown::Document &content);
+			void removeSelection();
+			void insertReturn(bool shift);
+			void backspace(bool word = false);
+			void deleteForward(bool word = false);
+			void insertTab(bool shift);
+			bool canUndo() const { return m_document.canUndo(); }
+			bool canRedo() const { return m_document.canRedo(); }
+			void undo();
+			void redo();
+
+			void toggleStyle(std::uint32_t style);
+			void setHeading(int level);
+			void toggleList(ListType type);
+			void toggleQuote();
+			void toggleCodeBlock();
+			void insertRule();
+			void setLink(std::string_view url, std::string_view text = {});
+			void removeLink();
+			void indent();
+			void outdent();
+			void clearFormatting();
+			bool toggleTaskAt(int position);
+			bool isTaskItemAt(int position) const;
+			std::string linkAt(int position) const;
+
+			// state at the cursor
+			bool hasStyle(std::uint32_t style) const { return m_currentStyle & style; }
+			const std::string &link() const { return m_currentLink; }
+			int headingLevel() const;
+			ListType listType() const;
+			bool quote() const { return currentInfo().quoteDepth > 0; }
+			bool codeBlock() const { return currentInfo().kind == markdown::BlockKind::CodeBlock; }
+			int wordCount() const;
+
+			Signal<> contentModified;
+			Signal<> selectionChanged;
+			Signal<> loaded;
 
 		private:
-			void setPlainTextMode(bool plain);
-			QTextBlockFormat plainBlockFormat() const;
-			QTextCharFormat plainCharFormat() const;
-			QTextCursor caret() const;
-			QTextCursor selectionCursor() const;
-			QList<QTextBlock> selectedBlocks() const;
+			class Edit;
+			const BlockInfo &currentInfo() const;
+			std::pair<int, int> selectedBlocks() const;
+			CharFormat typingFormat() const;
 			void modifyBlocks(const std::function<void(BlockInfo &)> &change);
-			void finishStructuralChange();
+			void setPending(std::uint32_t style);
 			void updateState();
-			void scheduleDecorations();
-			void updateDecorations();
-			void onContentsChange(int position, int removed, int added);
-			void applyPendingFormat();
-			void applyMarkdownShortcut(int blockPosition, int prefixLength, const BlockInfo &info, const BlockInfo &previous);
-			bool tryMarkdownShortcut(int position);
-			QTextCursor linkRange(int position) const;
-			QPointer<QTextDocument> m_document;
-			EditorTheme m_theme;
-			int m_cursor = 0;
-			int m_selectionStart = 0;
-			int m_selectionEnd = 0;
+			void load(TextDocument::Blocks blocks, bool plainText);
+			void insertText(std::u32string_view text, bool typing, bool newStep = false);
+			bool tryMarkdownShortcut();
+			std::optional<std::pair<int, int>> linkRange(int position) const;
+			TextDocument m_document;
+			Selection m_selection;
 			std::uint32_t m_currentStyle = 0;
-			QString m_currentLink;
-			BlockInfo m_currentBlock;
-			bool m_pendingActive = false;
-			std::uint32_t m_pendingStyle = 0;
-			int m_pendingStart = 0;
-			int m_pendingEnd = 0;
+			std::string m_currentLink;
+			std::optional<std::uint32_t> m_pendingStyle; // for text typed at the cursor
 			bool m_plainText = false;
-			bool m_loading = false;
-			bool m_applying = false;
-			bool m_decorationsScheduled = false;
-			QVariantList m_decorations;
-			int m_wordCount = 0;
+			mutable std::optional<int> m_wordCount;
 	};
 }

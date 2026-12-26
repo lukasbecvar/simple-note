@@ -1,4 +1,4 @@
-# simple note build image (fedora, qt from the distribution)
+# simple note build image (fedora, libraries from the distribution)
 FROM fedora:latest
 
 # install necessary packages
@@ -11,14 +11,11 @@ RUN dnf install -y \
     ca-certificates \
     file \
     rpm-build \
-    qt6-qtbase-devel \
-    qt6-qtbase-private-devel \
-    qt6-qtdeclarative-devel \
-    qt6-qtdeclarative \
-    libxkbcommon-devel \
-    mesa-libGL-devel \
-    mesa-libEGL-devel \
-    vulkan-headers \
+    SDL3-devel \
+    freetype-devel \
+    harfbuzz-devel \
+    fontconfig-devel \
+    catch-devel \
     dejavu-sans-fonts \
     && dnf clean all
 

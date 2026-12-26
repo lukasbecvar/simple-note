@@ -1,14 +1,9 @@
 #include "editor/EditorController.h"
+#include "base/Text.h"
 #include "markdown/MarkdownParser.h"
 #include "markdown/MarkdownSerializer.h"
-#include <QFontDatabase>
-#include <QQuickTextDocument>
-#include <QRegularExpression>
-#include <QTextCursor>
-#include <QTextDocument>
-#include <QTimer>
-#include <QVariantMap>
-#include <functional>
+#include <algorithm>
+#include <cctype>
 
 namespace sn::editor
 {
@@ -19,20 +14,8 @@ namespace sn::editor
 
 	namespace
 	{
-		bool sameInfo(const BlockInfo &a, const BlockInfo &b)
-		{
-			return a.kind == b.kind && a.headingLevel == b.headingLevel && a.list == b.list && a.task == b.task && a.listLevel == b.listLevel && a.indent == b.indent && a.listStart == b.listStart && a.quoteDepth == b.quoteDepth && a.codeInfo == b.codeInfo;
-		}
-
-		bool isTextKind(BlockKind kind)
-		{
-			return kind == BlockKind::Paragraph || kind == BlockKind::Heading;
-		}
-
-		int blockEnd(const QTextBlock &block)
-		{
-			return block.position() + block.length() - 1;
-		}
+		constexpr std::uint32_t kInlineStyles = md::style::kEmphasisMask | md::style::kCode;
+		constexpr int kMaxListLevel = 8;
 
 		BlockInfo paragraphLike(const BlockInfo &from)
 		{
@@ -42,371 +25,562 @@ namespace sn::editor
 			return info;
 		}
 
-		// qt forgets a caret at the start of the changed line and undo lands on the next one, a text edit there is remembered
-		void pinCaret(QTextCursor cursor)
+		void leaveList(BlockInfo &info, int indent)
 		{
-			if (!cursor.atBlockStart())
+			info.list = ListKind::None;
+			info.task = TaskState::None;
+			info.listLevel = 0;
+			info.listStart = 1;
+			info.indent = indent;
+		}
+
+		bool isRuleText(std::u32string_view text)
+		{
+			return text.size() >= 3 && (text[0] == U'-' || text[0] == U'*' || text[0] == U'_') && text.find_first_not_of(text[0]) == std::u32string_view::npos;
+		}
+
+		// language of a typed code fence
+		std::optional<std::string> fenceLanguage(std::u32string_view text)
+		{
+			if (!text.starts_with(U"```"))
 			{
-				return;
+				return std::nullopt;
 			}
-			cursor.insertText(QStringLiteral(" "));
-			cursor.deletePreviousChar();
+			const std::string language = text::trimmed(text::toUtf8(text.substr(3)));
+			if (language.find_first_of("` \t") != std::string::npos)
+			{
+				return std::nullopt;
+			}
+			return language;
 		}
 
-		// marks changes as made by the controller itself
-		class Applying
+		bool hasScheme(std::string_view url)
 		{
-			public:
-				explicit Applying(bool &flag): m_flag(flag), m_previous(flag) { m_flag = true; }
-				~Applying() { m_flag = m_previous; }
-				Applying(const Applying &) = delete;
-				Applying &operator=(const Applying &) = delete;
+			const std::size_t colon = url.find(':');
+			if (colon == std::string_view::npos || colon == 0 || !std::isalpha(static_cast<unsigned char>(url[0])))
+			{
+				return false;
+			}
+			return std::all_of(url.begin(), url.begin() + static_cast<std::ptrdiff_t>(colon), [](char ch) { return std::isalnum(static_cast<unsigned char>(ch)) || ch == '+' || ch == '.' || ch == '-'; });
+		}
 
-			private:
-				bool &m_flag;
-				bool m_previous = false;
-		};
+		std::string completeUrl(std::string url)
+		{
+			const bool relative = url.starts_with('#') || url.starts_with('/') || url.starts_with('.') || text::toLower(url).ends_with(".md");
+			if (hasScheme(url) || relative)
+			{
+				return url;
+			}
+			const bool mail = url.find('@') != std::string::npos && url.find('/') == std::string::npos;
+			return (mail ? "mailto:" : "https://") + url;
+		}
+
+		std::u32string withoutCarriageReturns(std::string_view utf8)
+		{
+			std::u32string result = text::toUtf32(utf8);
+			std::size_t kept = 0;
+			for (std::size_t i = 0; i < result.size(); ++i)
+			{
+				if (result[i] == U'\r' && i + 1 < result.size() && result[i + 1] == U'\n')
+				{
+					continue;
+				}
+				const char32_t ch = result[i];
+				result[kept++] = ch == U'\r' || ch == 0x2028 || ch == 0x2029 ? U'\n' : ch;
+			}
+			result.resize(kept);
+			return result;
+		}
 	}
 
-	EditorController::EditorController(QObject *parent): QObject(parent)
+	// one undo step, reports the change when it ends
+	class EditorController::Edit
 	{
-		const QFont fixed = QFontDatabase::systemFont(QFontDatabase::FixedFont);
-		if (!fixed.family().isEmpty())
-		{
-			m_theme.monoFamily = fixed.family();
-		}
-	}
+		public:
+			explicit Edit(EditorController &editor, bool typing = false, bool newStep = false): m_editor(editor), m_typing(typing), m_newStep(newStep) { m_editor.m_document.begin(m_editor.m_selection); }
 
-	void EditorController::attach(QQuickTextDocument *document)
-	{
-		setDocument(document ? document->textDocument() : nullptr);
-	}
+			~Edit()
+			{
+				const bool changed = m_editor.m_document.end(m_editor.m_selection, m_typing, m_newStep);
+				m_editor.m_wordCount.reset();
+				m_editor.updateState();
+				if (changed)
+				{
+					m_editor.contentModified.emit();
+				}
+				m_editor.selectionChanged.emit();
+			}
 
-	void EditorController::setDocument(QTextDocument *document)
+			Edit(const Edit &) = delete;
+			Edit &operator=(const Edit &) = delete;
+
+		private:
+			EditorController &m_editor;
+			bool m_typing = false;
+			bool m_newStep = false;
+	};
+
+	void EditorController::load(TextDocument::Blocks blocks, bool plainText)
 	{
-		if (m_document == document)
-		{
-			return;
-		}
-		if (m_document)
-		{
-			disconnect(m_document, nullptr, this, nullptr);
-		}
-		m_document = document;
-		if (m_document)
-		{
-			// contentsChange is only emitted once the document has a layout
-			m_document->documentLayout();
-			m_document->setIndentWidth(26);
-			m_document->setDocumentMargin(0);
-			connect(m_document, &QTextDocument::contentsChange, this, &EditorController::onContentsChange);
-		}
+		m_plainText = plainText;
+		m_document.reset(std::move(blocks));
+		m_selection = {};
+		m_pendingStyle.reset();
+		m_wordCount.reset();
 		updateState();
-		scheduleDecorations();
-		emit documentChanged();
+		loaded.emit();
+		selectionChanged.emit();
 	}
 
-	void EditorController::setPlainTextMode(bool plain)
+	void EditorController::loadMarkdown(std::string_view markdown)
 	{
-		if (m_plainText == plain)
-		{
-			return;
-		}
-		m_plainText = plain;
-		emit plainTextChanged();
+		load(blocksFromMarkdown(m_document, md::parse(markdown)), false);
 	}
 
-	QTextBlockFormat EditorController::plainBlockFormat() const
+	std::string EditorController::toMarkdown() const
 	{
-		QTextBlockFormat format;
-		format.setLineHeight(118, QTextBlockFormat::ProportionalHeight);
-		return format;
+		return md::serialize(markdownFromBlocks(m_document, m_document.blocks()));
 	}
 
-	QTextCharFormat EditorController::plainCharFormat() const
+	void EditorController::loadPlainText(std::string_view text)
 	{
-		// a markdown paragraph without inline style
-		return charFormatFor(md::style::kNone, QString(), BlockInfo{}, m_theme);
+		load(blocksFromPlainText(text::toUtf32(text)), true);
 	}
 
-	void EditorController::loadPlainText(const QString &text)
+	std::string EditorController::toPlainText() const
 	{
-		if (!m_document)
-		{
-			return;
-		}
-		setPlainTextMode(true);
-		m_pendingActive = false;
-		m_decorations.clear();
-		emit decorationsChanged();
-		{
-			Applying const guard(m_loading);
-			m_document->setPlainText(text);
-			QTextCursor cursor(m_document);
-			cursor.select(QTextCursor::Document);
-			cursor.setBlockFormat(plainBlockFormat());
-			cursor.setCharFormat(plainCharFormat());
-			m_document->clearUndoRedoStacks();
-		}
-		m_cursor = m_selectionStart = m_selectionEnd = 0;
-		updateState();
-		updateDecorations();
+		return text::toUtf8(m_document.text(0, m_document.length()));
 	}
 
-	QString EditorController::toPlainText() const
-	{
-		return m_document ? m_document->toPlainText() : QString();
-	}
-
-	QString EditorController::text() const
+	std::string EditorController::text() const
 	{
 		return m_plainText ? toPlainText() : toMarkdown();
 	}
 
-	void EditorController::loadMarkdown(const QString &markdown)
+	int EditorController::selectionStart() const
 	{
-		if (!m_document)
+		return std::min(m_selection.cursor, m_selection.anchor);
+	}
+
+	int EditorController::selectionEnd() const
+	{
+		return std::max(m_selection.cursor, m_selection.anchor);
+	}
+
+	std::string EditorController::selectedText() const
+	{
+		return text::toUtf8(m_document.text(selectionStart(), selectionEnd()));
+	}
+
+	md::Document EditorController::selectedContent() const
+	{
+		const int from = selectionStart();
+		const int to = selectionEnd();
+		TextDocument::Blocks blocks;
+		const auto [first, last] = selectedBlocks();
+		for (int index = first; index <= last; ++index)
+		{
+			const int start = m_document.blockStart(index);
+			const int begin = std::max(0, from - start);
+			const int end = std::min(to - start, m_document.block(index).length());
+			TextBlock block = m_document.block(index);
+			block.text = block.text.substr(static_cast<std::size_t>(begin), static_cast<std::size_t>(end - begin));
+			block.formats = std::vector<CharFormat>(block.formats.begin() + begin, block.formats.begin() + end);
+			blocks.push_back(std::move(block));
+		}
+		if (blocks.size() == 1 && blocks[0].length() < m_document.block(first).length())
+		{
+			// a part of a line is only text
+			blocks[0].info = {};
+		}
+		return markdownFromBlocks(m_document, blocks);
+	}
+
+	void EditorController::select(int anchor, int cursor)
+	{
+		const Selection next{std::clamp(cursor, 0, m_document.length()), std::clamp(anchor, 0, m_document.length())};
+		if (next == m_selection)
 		{
 			return;
 		}
-		setPlainTextMode(false);
-		m_pendingActive = false;
-		// old decoration positions must not apply to the new text
-		m_decorations.clear();
-		emit decorationsChanged();
-		{
-			Applying const guard(m_loading);
-			loadDocument(m_document, md::parse(markdown.toStdString()), m_theme);
-		}
-		m_cursor = m_selectionStart = m_selectionEnd = 0;
+		m_selection = next;
+		m_pendingStyle.reset();
 		updateState();
-		updateDecorations();
+		selectionChanged.emit();
 	}
 
-	QString EditorController::toMarkdown() const
+	void EditorController::setCursor(int position, bool keepAnchor)
 	{
-		if (!m_document)
-		{
-			return {};
-		}
-		return QString::fromStdString(md::serialize(readDocument(m_document)));
+		select(keepAnchor ? m_selection.anchor : position, position);
 	}
 
-	void EditorController::setSelection(int cursorPosition, int selectionStart, int selectionEnd)
+	void EditorController::selectAll()
 	{
-		m_cursor = cursorPosition;
-		m_selectionStart = std::min(selectionStart, selectionEnd);
-		m_selectionEnd = std::max(selectionStart, selectionEnd);
-		if (m_pendingActive && (m_selectionStart != m_selectionEnd || m_cursor < m_pendingStart || m_cursor > m_pendingEnd + 1))
-		{
-			m_pendingActive = false;
-		}
-		updateState();
+		select(0, m_document.length());
 	}
 
-	// edit blocks have to start here, undo puts the cursor back where the block was opened
-	QTextCursor EditorController::caret() const
+	void EditorController::selectWordAt(int position)
 	{
-		QTextCursor cursor(m_document);
-		cursor.setPosition(std::clamp(m_cursor, 0, m_document->characterCount() - 1));
-		return cursor;
+		const int index = m_document.blockIndex(position);
+		const int start = m_document.blockStart(index);
+		const std::u32string &line = m_document.block(index).text;
+		int from = std::min(position - start, static_cast<int>(line.size()));
+		int to = from;
+		const auto inWord = [&](int offset) { return text::isLetterOrNumber(line[static_cast<std::size_t>(offset)]) || text::extendsCharacter(line[static_cast<std::size_t>(offset)]) || line[static_cast<std::size_t>(offset)] == U'_'; };
+		while (from > 0 && inWord(from - 1))
+		{
+			--from;
+		}
+		while (to < static_cast<int>(line.size()) && inWord(to))
+		{
+			++to;
+		}
+		if (from == to)
+		{
+			to = nextCharacter(line, from);
+		}
+		select(start + from, start + to);
 	}
 
-	QTextCursor EditorController::selectionCursor() const
+	void EditorController::selectBlockAt(int position)
 	{
-		QTextCursor cursor(m_document);
-		const int max = m_document->characterCount() - 1;
-		if (m_selectionStart != m_selectionEnd)
-		{
-			cursor.setPosition(std::clamp(m_selectionStart, 0, max));
-			cursor.setPosition(std::clamp(m_selectionEnd, 0, max), QTextCursor::KeepAnchor);
-		}
-		else
-		{
-			cursor.setPosition(std::clamp(m_cursor, 0, max));
-		}
-		return cursor;
+		const int index = m_document.blockIndex(position);
+		select(m_document.blockStart(index), m_document.blockEnd(index));
 	}
 
-	QList<QTextBlock> EditorController::selectedBlocks() const
+	int EditorController::characterLeft(int position) const
 	{
-		QList<QTextBlock> blocks;
-		if (!m_document)
-		{
-			return blocks;
-		}
-		const QTextCursor cursor = selectionCursor();
-		QTextBlock block = m_document->findBlock(cursor.selectionStart());
-		const QTextBlock last = m_document->findBlock(cursor.selectionEnd());
-		while (block.isValid())
-		{
-			blocks << block;
-			if (block == last)
-			{
-				break;
-			}
-			block = block.next();
-		}
-		return blocks;
+		const int index = m_document.blockIndex(position);
+		const int start = m_document.blockStart(index);
+		return position == start ? std::max(0, position - 1) : start + previousCharacter(m_document.block(index).text, position - start);
 	}
 
-	int EditorController::listKind() const
+	int EditorController::characterRight(int position) const
 	{
-		switch (m_currentBlock.list)
+		const int index = m_document.blockIndex(position);
+		const int start = m_document.blockStart(index);
+		return position == m_document.blockEnd(index) ? std::min(m_document.length(), position + 1) : start + nextCharacter(m_document.block(index).text, position - start);
+	}
+
+	int EditorController::wordLeft(int position) const
+	{
+		const int index = m_document.blockIndex(position);
+		const int start = m_document.blockStart(index);
+		return position == start ? std::max(0, position - 1) : start + previousWord(m_document.block(index).text, position - start);
+	}
+
+	int EditorController::wordRight(int position) const
+	{
+		const int index = m_document.blockIndex(position);
+		const int start = m_document.blockStart(index);
+		return position == m_document.blockEnd(index) ? std::min(m_document.length(), position + 1) : start + nextWord(m_document.block(index).text, position - start);
+	}
+
+	const BlockInfo &EditorController::currentInfo() const
+	{
+		return m_document.block(m_document.blockIndex(hasSelection() ? selectionStart() : m_selection.cursor)).info;
+	}
+
+	std::pair<int, int> EditorController::selectedBlocks() const
+	{
+		return {m_document.blockIndex(selectionStart()), m_document.blockIndex(selectionEnd())};
+	}
+
+	int EditorController::headingLevel() const
+	{
+		return currentInfo().kind == BlockKind::Heading ? currentInfo().headingLevel : 0;
+	}
+
+	EditorController::ListType EditorController::listType() const
+	{
+		switch (currentInfo().list)
 		{
 			case ListKind::Bullet:
-				return static_cast<int>(m_currentBlock.task != TaskState::None ? ListType::CheckList : ListType::BulletList);
+				return currentInfo().task != TaskState::None ? ListType::CheckList : ListType::BulletList;
 			case ListKind::Ordered:
-				return static_cast<int>(ListType::NumberedList);
+				return ListType::NumberedList;
 			default:
-				return static_cast<int>(ListType::NoList);
+				return ListType::NoList;
 		}
 	}
 
 	void EditorController::updateState()
 	{
-		std::uint32_t style = 0;
-		QString href;
-		BlockInfo info;
-		if (m_document)
+		const int position = hasSelection() ? selectionStart() + 1 : m_selection.cursor;
+		const int index = m_document.blockIndex(position);
+		const int offset = position - m_document.blockStart(index);
+		const TextBlock &block = m_document.block(index);
+		CharFormat format;
+		if (!block.formats.empty())
 		{
-			QTextCursor cursor(m_document);
-			const int max = m_document->characterCount() - 1;
-			const int position = m_selectionStart != m_selectionEnd ? m_selectionStart + 1 : m_cursor;
-			cursor.setPosition(std::clamp(position, 0, max));
-			info = blockInfo(cursor.block());
-			const QTextCharFormat format = cursor.charFormat();
-			style = styleOf(format, info);
-			href = format.isAnchor() ? format.anchorHref() : QString();
+			format = block.formats[static_cast<std::size_t>(std::max(0, offset - 1))];
 		}
-		if (m_pendingActive)
-		{
-			style = (style & ~(md::style::kEmphasisMask | md::style::kCode)) | m_pendingStyle;
-		}
-
-		m_currentStyle = style;
-		m_currentLink = href;
-		m_currentBlock = info;
-		emit formatChanged();
+		m_currentStyle = m_pendingStyle ? (format.style & ~kInlineStyles) | *m_pendingStyle : format.style;
+		m_currentLink = m_document.href(format.link);
 	}
 
-	void EditorController::finishStructuralChange()
+	int EditorController::wordCount() const
 	{
+		if (!m_wordCount)
+		{
+			int words = 0;
+			for (const TextBlock &block : m_document.blocks())
+			{
+				bool inWord = false;
+				for (const char32_t ch : block.text)
+				{
+					const bool letter = text::isLetterOrNumber(ch);
+					words += letter && !inWord ? 1 : 0;
+					inWord = letter || (inWord && (ch == U'\'' || ch == 0x2019 || text::extendsCharacter(ch)));
+				}
+			}
+			m_wordCount = words;
+		}
+		return *m_wordCount;
+	}
+
+	CharFormat EditorController::typingFormat() const
+	{
+		const int index = m_document.blockIndex(m_selection.cursor);
+		const auto offset = static_cast<std::size_t>(m_selection.cursor - m_document.blockStart(index));
+		const TextBlock &block = m_document.block(index);
+		if (block.info.isCode() || m_plainText)
+		{
+			return {};
+		}
+		CharFormat format;
+		if (!block.formats.empty())
+		{
+			format = block.formats[offset > 0 ? offset - 1 : 0];
+		}
+		// text typed next to a link does not belong to it
+		if (offset == 0 || offset == block.formats.size() || block.formats[offset].link != format.link)
+		{
+			format.link = 0;
+		}
+		format.style &= ~md::style::kHardBreak;
+		if (m_pendingStyle)
+		{
+			format.style = (format.style & ~kInlineStyles) | *m_pendingStyle;
+		}
+		return format;
+	}
+
+	void EditorController::setPending(std::uint32_t style)
+	{
+		m_pendingStyle = style;
 		updateState();
-		scheduleDecorations();
+		selectionChanged.emit();
+	}
+
+	void EditorController::insertText(std::u32string_view text, bool typing, bool newStep)
+	{
+		const Edit edit(*this, typing && !hasSelection(), newStep);
+		const CharFormat format = typingFormat();
+		if (hasSelection())
+		{
+			removeSelection();
+		}
+		const bool code = m_document.block(m_document.blockIndex(m_selection.cursor)).info.isCode();
+		int position = m_selection.cursor;
+		std::size_t from = 0;
+		while (true)
+		{
+			const std::size_t to = code ? std::u32string_view::npos : text.find(U'\n', from);
+			const std::u32string_view line = text.substr(from, to == std::u32string_view::npos ? to : to - from);
+			m_document.insert(position, line, format);
+			position += static_cast<int>(line.size());
+			if (to == std::u32string_view::npos)
+			{
+				break;
+			}
+			BlockInfo info = m_document.block(m_document.blockIndex(position)).info;
+			if (info.kind == BlockKind::Heading || info.kind == BlockKind::Rule)
+			{
+				info = paragraphLike(info);
+			}
+			m_document.split(position, info);
+			++position;
+			from = to + 1;
+		}
+		m_selection = {position, position};
+		m_pendingStyle.reset();
+	}
+
+	void EditorController::typeText(std::string_view utf8)
+	{
+		const std::u32string text = withoutCarriageReturns(utf8);
+		if (text.empty())
+		{
+			return;
+		}
+		// a new word starts a new undo step
+		const int before = m_selection.cursor;
+		const std::u32string previous = before > 0 ? m_document.text(before - 1, before) : std::u32string();
+		const bool newWord = !previous.empty() && text::isSpace(previous[0]) && !text::isSpace(text[0]);
+		insertText(text, true, newWord);
+		if (text == U" ")
+		{
+			tryMarkdownShortcut();
+		}
+	}
+
+	void EditorController::pasteText(std::string_view text)
+	{
+		if (!text.empty())
+		{
+			insertText(withoutCarriageReturns(text), false);
+		}
+	}
+
+	void EditorController::pasteContent(const md::Document &content)
+	{
+		TextDocument::Blocks pasted = blocksFromMarkdown(m_document, content);
+		if (pasted.empty())
+		{
+			return;
+		}
+		if (m_plainText || currentInfo().isCode())
+		{
+			TextDocument plain;
+			plain.reset(std::move(pasted));
+			pasteText(text::toUtf8(plain.text(0, plain.length())));
+			return;
+		}
+		const Edit edit(*this);
+		if (hasSelection())
+		{
+			removeSelection();
+		}
+		const int index = m_document.blockIndex(m_selection.cursor);
+		const auto offset = static_cast<std::ptrdiff_t>(m_selection.cursor - m_document.blockStart(index));
+		const TextBlock current = m_document.block(index);
+		TextBlock tail = current;
+		tail.text.erase(0, static_cast<std::size_t>(offset));
+		tail.formats.erase(tail.formats.begin(), tail.formats.begin() + offset);
+
+		TextDocument::Blocks blocks;
+		const bool intoEmptyLine = current.text.empty() && current.info.kind == BlockKind::Paragraph && !current.info.isListItem();
+		if (intoEmptyLine)
+		{
+			pasted.front().info.quoteDepth = std::max(pasted.front().info.quoteDepth, current.info.quoteDepth);
+		}
+		else
+		{
+			TextBlock head = current;
+			head.text.resize(static_cast<std::size_t>(offset));
+			head.formats.resize(static_cast<std::size_t>(offset));
+			if (pasted.front().info.isText())
+			{
+				head.text += pasted.front().text;
+				head.formats.insert(head.formats.end(), pasted.front().formats.begin(), pasted.front().formats.end());
+				pasted.erase(pasted.begin());
+			}
+			blocks.push_back(std::move(head));
+		}
+		std::move(pasted.begin(), pasted.end(), std::back_inserter(blocks));
+		if (!tail.text.empty() && !blocks.back().info.isText())
+		{
+			TextBlock rest;
+			rest.info = paragraphLike(current.info);
+			blocks.push_back(std::move(rest));
+		}
+		int position = m_document.blockStart(index);
+		for (const TextBlock &block : blocks)
+		{
+			position += block.length() + 1;
+		}
+		blocks.back().text += tail.text;
+		blocks.back().formats.insert(blocks.back().formats.end(), tail.formats.begin(), tail.formats.end());
+		m_document.replaceBlocks(index, 1, std::move(blocks));
+		m_selection = {position - 1, position - 1};
+		m_pendingStyle.reset();
+	}
+
+	void EditorController::removeSelection()
+	{
+		if (!hasSelection())
+		{
+			return;
+		}
+		const Edit edit(*this);
+		const int from = selectionStart();
+		m_document.remove(from, selectionEnd());
+		m_selection = {from, from};
+		m_pendingStyle.reset();
+	}
+
+	void EditorController::undo()
+	{
+		if (m_document.undo(&m_selection))
+		{
+			m_pendingStyle.reset();
+			m_wordCount.reset();
+			updateState();
+			contentModified.emit();
+			selectionChanged.emit();
+		}
+	}
+
+	void EditorController::redo()
+	{
+		if (m_document.redo(&m_selection))
+		{
+			m_pendingStyle.reset();
+			m_wordCount.reset();
+			updateState();
+			contentModified.emit();
+			selectionChanged.emit();
+		}
 	}
 
 	void EditorController::modifyBlocks(const std::function<void(BlockInfo &)> &change)
 	{
-		if (!m_document)
+		const Edit edit(*this);
+		const auto [first, last] = selectedBlocks();
+		for (int index = first; index <= last; ++index)
 		{
-			return;
-		}
-		Applying const guard(m_applying);
-		QTextCursor edit = caret();
-		edit.beginEditBlock();
-		bool changed = false;
-		for (const QTextBlock &block : selectedBlocks())
-		{
-			BlockInfo info = blockInfo(block);
-			const BlockInfo before = info;
+			BlockInfo info = m_document.block(index).info;
 			change(info);
-			if (sameInfo(before, info))
-			{
-				continue;
-			}
-			if (!changed)
-			{
-				pinCaret(edit);
-				changed = true;
-			}
-			QTextCursor cursor(block);
-			cursor.setBlockFormat(blockFormatFor(info, m_theme));
-			normalizeBlock(block, m_theme, &before);
+			m_document.setInfo(index, info);
 		}
-		syncLists(m_document, m_theme);
-		edit.endEditBlock();
-		finishStructuralChange();
 	}
 
-	void EditorController::toggleStyle(int style)
+	void EditorController::toggleStyle(std::uint32_t style)
 	{
-		if (m_plainText)
+		if (m_plainText || currentInfo().isCode())
 		{
 			return;
 		}
-		if (!m_document)
+		if (!hasSelection())
 		{
+			setPending(m_pendingStyle.value_or(m_currentStyle & kInlineStyles) ^ style);
 			return;
 		}
-		const auto flag = static_cast<std::uint32_t>(style);
-		QTextCursor const selection = selectionCursor();
-
-		if (!selection.hasSelection())
+		bool everywhere = true;
+		const int from = selectionStart();
+		const int to = selectionEnd();
+		const auto applies = [&](const BlockInfo &info) { return info.isText() && !(style == md::style::kBold && info.kind == BlockKind::Heading); };
+		const auto [first, last] = selectedBlocks();
+		for (int index = first; index <= last; ++index)
 		{
-			const std::uint32_t base = m_pendingActive ? m_pendingStyle : (m_currentStyle & (md::style::kEmphasisMask | md::style::kCode));
-			m_pendingStyle = base ^ flag;
-			m_pendingActive = true;
-			m_pendingStart = m_pendingEnd = m_cursor;
-			updateState();
-			return;
-		}
-
-		struct Piece
-		{
-			int start = 0;
-			int end = 0;
-			std::uint32_t style = 0;
-			QString href;
-			BlockInfo info;
-		};
-
-		std::vector<Piece> pieces;
-		const int from = selection.selectionStart();
-		const int to = selection.selectionEnd();
-		bool allHave = true;
-		for (QTextBlock block = m_document->findBlock(from); block.isValid() && block.position() <= to; block = block.next())
-		{
-			const BlockInfo info = blockInfo(block);
-			if (!isTextKind(info.kind))
+			const TextBlock &block = m_document.block(index);
+			const int start = m_document.blockStart(index);
+			for (int offset = std::max(0, from - start); applies(block.info) && offset < std::min(to - start, block.length()); ++offset)
 			{
-				continue;
-			}
-			for (auto it = block.begin(); !it.atEnd(); ++it)
-			{
-				const QTextFragment fragment = it.fragment();
-				const int start = std::max(from, fragment.position());
-				const int end = std::min(to, fragment.position() + fragment.length());
-				if (start >= end)
-				{
-					continue;
-				}
-				const QTextCharFormat format = fragment.charFormat();
-				const std::uint32_t s = styleOf(format, info);
-				if (!(s & flag) && !(flag == md::style::kBold && info.kind == BlockKind::Heading))
-				{
-					allHave = false;
-				}
-				pieces.push_back({start, end, s, format.isAnchor() ? format.anchorHref() : QString(), info});
+				everywhere = everywhere && (block.formats[static_cast<std::size_t>(offset)].style & style);
 			}
 		}
-		if (pieces.empty())
-		{
-			return;
-		}
-
-		Applying const guard(m_applying);
-		QTextCursor cursor = caret();
-		cursor.beginEditBlock();
-		for (const Piece &piece : pieces)
-		{
-			const std::uint32_t s = allHave ? (piece.style & ~flag) : (piece.style | flag);
-			cursor.setPosition(piece.start);
-			cursor.setPosition(piece.end, QTextCursor::KeepAnchor);
-			cursor.setCharFormat(charFormatFor(s, piece.href, piece.info, m_theme));
-		}
-		cursor.endEditBlock();
-		updateState();
+		const Edit edit(*this);
+		m_document.changeFormat(from, to,
+			[&](const BlockInfo &info, CharFormat &format)
+			{
+				if (applies(info))
+				{
+					format.style = everywhere ? format.style & ~style : format.style | style;
+				}
+			}
+		);
 	}
 
 	void EditorController::clearFormatting()
@@ -415,39 +589,13 @@ namespace sn::editor
 		{
 			return;
 		}
-		if (!m_document)
+		if (!hasSelection())
 		{
+			setPending(md::style::kNone);
 			return;
 		}
-		QTextCursor const selection = selectionCursor();
-		if (!selection.hasSelection())
-		{
-			m_pendingActive = true;
-			m_pendingStyle = 0;
-			m_pendingStart = m_pendingEnd = m_cursor;
-			updateState();
-			return;
-		}
-		Applying const guard(m_applying);
-		QTextCursor cursor = caret();
-		cursor.beginEditBlock();
-		const int from = selection.selectionStart();
-		const int to = selection.selectionEnd();
-		for (QTextBlock block = m_document->findBlock(from); block.isValid() && block.position() <= to; block = block.next())
-		{
-			const BlockInfo info = blockInfo(block);
-			const int start = std::max(from, block.position());
-			const int end = std::min(to, blockEnd(block));
-			if (start >= end)
-			{
-				continue;
-			}
-			cursor.setPosition(start);
-			cursor.setPosition(end, QTextCursor::KeepAnchor);
-			cursor.setCharFormat(charFormatFor(md::style::kNone, QString(), info, m_theme));
-		}
-		cursor.endEditBlock();
-		updateState();
+		const Edit edit(*this);
+		m_document.changeFormat(selectionStart(), selectionEnd(), [](const BlockInfo &, CharFormat &format) { format = {}; });
 	}
 
 	void EditorController::setHeading(int level)
@@ -456,91 +604,85 @@ namespace sn::editor
 		{
 			return;
 		}
-		const QList<QTextBlock> blocks = selectedBlocks();
-		bool allSame = level > 0;
-		for (const QTextBlock &block : blocks)
+		const auto [first, last] = selectedBlocks();
+		bool same = level > 0;
+		for (int index = first; index <= last; ++index)
 		{
-			const BlockInfo info = blockInfo(block);
-			if (info.kind != BlockKind::Heading || info.headingLevel != level)
-			{
-				allSame = false;
-			}
+			const BlockInfo &info = m_document.block(index).info;
+			same = same && info.kind == BlockKind::Heading && info.headingLevel == level;
 		}
 		modifyBlocks(
 			[&](BlockInfo &info)
 			{
-				if (!isTextKind(info.kind))
+				if (!info.isText())
 				{
 					return;
 				}
-				if (level <= 0 || allSame)
-				{
-					info.kind = BlockKind::Paragraph;
-					info.headingLevel = 0;
-				}
-				else
-				{
-					info.kind = BlockKind::Heading;
-					info.headingLevel = std::clamp(level, 1, 6);
-				}
+				const bool heading = level > 0 && !same;
+				info.kind = heading ? BlockKind::Heading : BlockKind::Paragraph;
+				info.headingLevel = heading ? std::clamp(level, 1, 6) : 0;
 			}
 		);
 	}
 
-	void EditorController::toggleList(int typeValue)
+	void EditorController::toggleList(ListType type)
 	{
 		if (m_plainText)
 		{
 			return;
 		}
-		const auto type = static_cast<ListType>(typeValue);
-		const QList<QTextBlock> blocks = selectedBlocks();
-		bool allSame = true;
-		for (const QTextBlock &block : blocks)
+		const auto matches = [&](const BlockInfo &info)
 		{
-			const BlockInfo info = blockInfo(block);
-			const bool same =
-				(type == ListType::BulletList && info.list == ListKind::Bullet && info.task == TaskState::None) || (type == ListType::NumberedList && info.list == ListKind::Ordered) || (type == ListType::CheckList && info.task != TaskState::None);
-			if (!same && isTextKind(info.kind))
+			switch (type)
 			{
-				allSame = false;
+				case ListType::BulletList:
+					return info.list == ListKind::Bullet && info.task == TaskState::None;
+				case ListType::NumberedList:
+					return info.list == ListKind::Ordered;
+				case ListType::CheckList:
+					return info.task != TaskState::None;
+				default:
+					return false;
 			}
+		};
+		const auto [first, last] = selectedBlocks();
+		bool same = true;
+		for (int index = first; index <= last; ++index)
+		{
+			const BlockInfo &info = m_document.block(index).info;
+			same = same && (matches(info) || !info.isText());
 		}
 		modifyBlocks(
 			[&](BlockInfo &info)
 			{
-				if (!isTextKind(info.kind))
+				if (!info.isText())
 				{
 					return;
 				}
-				if (type == ListType::NoList || allSame)
+				if (type == ListType::NoList || same)
 				{
 					if (info.isListItem())
 					{
-						info.indent = info.listLevel - 1;
-						info.list = ListKind::None;
-						info.task = TaskState::None;
-						info.listLevel = 0;
+						leaveList(info, info.listLevel - 1);
 					}
 					return;
 				}
 				if (!info.isListItem())
 				{
 					info.listLevel = info.indent + 1;
+					info.indent = 0;
 				}
 				info.list = type == ListType::NumberedList ? ListKind::Ordered : ListKind::Bullet;
-				if (type == ListType::CheckList)
-				{
-					info.task = info.task == TaskState::None ? TaskState::Unchecked : info.task;
-				}
-				else
+				if (type != ListType::CheckList)
 				{
 					info.task = TaskState::None;
 				}
-				if (info.kind == BlockKind::Heading && type != ListType::NoList)
+				else if (info.task == TaskState::None)
 				{
-					info.kind = BlockKind::Paragraph, info.headingLevel = 0;
+					info.task = TaskState::Unchecked;
 				}
+				info.kind = BlockKind::Paragraph;
+				info.headingLevel = 0;
 			}
 		);
 	}
@@ -551,15 +693,13 @@ namespace sn::editor
 		{
 			return;
 		}
-		bool allQuoted = true;
-		for (const QTextBlock &block : selectedBlocks())
+		const auto [first, last] = selectedBlocks();
+		bool quoted = true;
+		for (int index = first; index <= last; ++index)
 		{
-			if (blockInfo(block).quoteDepth == 0)
-			{
-				allQuoted = false;
-			}
+			quoted = quoted && m_document.block(index).info.quoteDepth > 0;
 		}
-		modifyBlocks([&](BlockInfo &info) { info.quoteDepth = allQuoted ? 0 : std::max(1, info.quoteDepth); });
+		modifyBlocks([&](BlockInfo &info) { info.quoteDepth = quoted ? 0 : std::max(1, info.quoteDepth); });
 	}
 
 	void EditorController::toggleCodeBlock()
@@ -568,18 +708,9 @@ namespace sn::editor
 		{
 			return;
 		}
-		if (!m_document)
-		{
-			return;
-		}
-		const QList<QTextBlock> blocks = selectedBlocks();
-		if (blocks.isEmpty())
-		{
-			return;
-		}
-
-		const BlockInfo first = blockInfo(blocks.first());
-		if (first.kind == BlockKind::CodeBlock)
+		const auto [first, last] = selectedBlocks();
+		const BlockInfo &firstInfo = m_document.block(first).info;
+		if (firstInfo.kind == BlockKind::CodeBlock)
 		{
 			modifyBlocks(
 				[](BlockInfo &info)
@@ -593,30 +724,14 @@ namespace sn::editor
 			);
 			return;
 		}
-
-		// merge the selected blocks into one code block
-		QStringList lines;
-		for (const QTextBlock &block : blocks)
-		{
-			lines << block.text();
-		}
-
-		Applying const guard(m_applying);
-		QTextCursor cursor = caret();
-		cursor.beginEditBlock();
-		pinCaret(cursor);
-		cursor.setPosition(blocks.first().position());
-		cursor.setPosition(blockEnd(blocks.last()), QTextCursor::KeepAnchor);
-		cursor.removeSelectedText();
-		BlockInfo info = paragraphLike(first);
-		info.kind = BlockKind::CodeBlock;
-		cursor.setBlockFormat(blockFormatFor(info, m_theme));
-		const QTextCharFormat format = charFormatFor(md::style::kNone, QString(), info, m_theme);
-		cursor.setBlockCharFormat(format);
-		cursor.insertText(lines.join(QChar(QChar::LineSeparator)), format);
-		syncLists(m_document, m_theme);
-		cursor.endEditBlock();
-		finishStructuralChange();
+		// the selected blocks become one code block
+		const Edit edit(*this);
+		TextBlock code;
+		code.info = paragraphLike(firstInfo);
+		code.info.kind = BlockKind::CodeBlock;
+		code.text = m_document.text(m_document.blockStart(first), m_document.blockEnd(last));
+		code.formats.resize(code.text.size());
+		m_document.replaceBlocks(first, last - first + 1, {std::move(code)});
 	}
 
 	void EditorController::insertRule()
@@ -625,221 +740,106 @@ namespace sn::editor
 		{
 			return;
 		}
-		if (!m_document)
-		{
-			return;
-		}
-		Applying const guard(m_applying);
-		QTextCursor cursor = selectionCursor();
-		cursor.beginEditBlock();
-		pinCaret(caret());
-		QTextBlock const block = cursor.block();
-		const BlockInfo current = blockInfo(block);
-		BlockInfo rule;
-		rule.kind = BlockKind::Rule;
-		rule.quoteDepth = current.quoteDepth;
-		const BlockInfo paragraph = paragraphLike(BlockInfo{});
-
-		if (block.text().isEmpty() && current.kind == BlockKind::Paragraph && !current.isListItem())
-		{
-			cursor.setBlockFormat(blockFormatFor(rule, m_theme));
-		}
-		else
-		{
-			cursor.setPosition(blockEnd(block));
-			cursor.insertBlock(blockFormatFor(rule, m_theme), charFormatFor(md::style::kNone, QString(), rule, m_theme));
-		}
-		cursor.insertBlock(blockFormatFor(paragraph, m_theme), charFormatFor(md::style::kNone, QString(), paragraph, m_theme));
-		syncLists(m_document, m_theme);
-		cursor.endEditBlock();
-		finishStructuralChange();
+		const Edit edit(*this);
+		const int index = m_document.blockIndex(selectionEnd());
+		const TextBlock &current = m_document.block(index);
+		TextBlock rule;
+		rule.info.kind = BlockKind::Rule;
+		rule.info.quoteDepth = current.info.quoteDepth;
+		const bool replace = current.text.empty() && current.info.kind == BlockKind::Paragraph && !current.info.isListItem();
+		m_document.replaceBlocks(replace ? index : index + 1, replace ? 1 : 0, {std::move(rule), TextBlock{}});
+		const int position = m_document.blockStart(replace ? index + 1 : index + 2);
+		m_selection = {position, position};
 	}
 
-	QTextCursor EditorController::linkRange(int position) const
+	std::optional<std::pair<int, int>> EditorController::linkRange(int position) const
 	{
-		QTextCursor cursor(m_document);
-		const QTextBlock block = m_document->findBlock(position);
-		QString href;
-		for (auto it = block.begin(); !it.atEnd(); ++it)
+		const int index = m_document.blockIndex(position);
+		const int start = m_document.blockStart(index);
+		const std::vector<CharFormat> &formats = m_document.block(index).formats;
+		const auto linkOf = [&](int offset) { return offset >= 0 && offset < static_cast<int>(formats.size()) ? formats[static_cast<std::size_t>(offset)].link : 0; };
+		int offset = position - start;
+		if (linkOf(offset) == 0)
 		{
-			const QTextFragment fragment = it.fragment();
-			if (position >= fragment.position() && position <= fragment.position() + fragment.length() && fragment.charFormat().isAnchor())
-			{
-				href = fragment.charFormat().anchorHref();
-				if (position < fragment.position() + fragment.length())
-				{
-					break;
-				}
-			}
+			--offset; // right behind a link
 		}
-		if (href.isEmpty())
+		const int link = linkOf(offset);
+		if (link == 0)
 		{
-			return {};
+			return std::nullopt;
 		}
-		int start = -1;
-		int end = -1;
-		for (auto it = block.begin(); !it.atEnd(); ++it)
+		int from = offset;
+		int to = offset + 1;
+		while (linkOf(from - 1) == link)
 		{
-			const QTextFragment fragment = it.fragment();
-			const bool inLink = fragment.charFormat().isAnchor() && fragment.charFormat().anchorHref() == href;
-			const int fStart = fragment.position();
-			const int fEnd = fStart + fragment.length();
-			if (inLink)
-			{
-				if (start < 0 || fStart != end)
-				{
-					if (fStart > position)
-					{
-						break;
-					}
-					start = fStart;
-				}
-				end = fEnd;
-			}
-			else if (start >= 0 && end >= position)
-			{
-				break;
-			}
-			else
-			{
-				start = end = -1;
-			}
+			--from;
 		}
-		if (start < 0 || position < start || position > end)
+		while (linkOf(to) == link)
 		{
-			return {};
+			++to;
 		}
-		cursor.setPosition(start);
-		cursor.setPosition(end, QTextCursor::KeepAnchor);
-		return cursor;
+		return std::pair(start + from, start + to);
 	}
 
-	void EditorController::setLink(const QString &rawUrl, const QString &text)
+	std::string EditorController::linkAt(int position) const
 	{
-		if (m_plainText)
-		{
-			return;
-		}
-		if (!m_document)
-		{
-			return;
-		}
-		QString url = rawUrl.trimmed();
-		if (url.isEmpty())
+		const int index = m_document.blockIndex(position);
+		const int offset = position - m_document.blockStart(index);
+		const TextBlock &block = m_document.block(index);
+		return offset < block.length() ? m_document.href(block.formats[static_cast<std::size_t>(offset)].link) : std::string();
+	}
+
+	void EditorController::setLink(std::string_view rawUrl, std::string_view text)
+	{
+		const std::string trimmed = text::trimmed(rawUrl);
+		if (m_plainText || trimmed.empty())
 		{
 			removeLink();
 			return;
 		}
-		static const QRegularExpression scheme(QStringLiteral("^[a-zA-Z][a-zA-Z0-9+.-]*:"));
-		const bool relative = url.startsWith(QLatin1Char('#')) || url.startsWith(QLatin1Char('/')) || url.startsWith(QLatin1Char('.')) || url.endsWith(QLatin1String(".md"), Qt::CaseInsensitive);
-		if (!scheme.match(url).hasMatch() && !relative)
+		const int link = m_document.internLink(completeUrl(trimmed));
+		std::optional<std::pair<int, int>> range = linkRange(m_selection.cursor);
+		if (hasSelection())
 		{
-			url.prepend(url.contains(QLatin1Char('@')) && !url.contains(QLatin1Char('/')) ? QStringLiteral("mailto:") : QStringLiteral("https://"));
+			range = {selectionStart(), selectionEnd()};
 		}
-
-		Applying const guard(m_applying);
-		QTextCursor selection = selectionCursor();
-		if (!selection.hasSelection())
+		if (!range && currentInfo().isCode())
 		{
-			QTextCursor const existing = linkRange(selection.position());
-			if (!existing.isNull() && existing.hasSelection())
-			{
-				selection = existing;
-			}
-			else
-			{
-				const BlockInfo info = blockInfo(selection.block());
-				const QString label = text.isEmpty() ? rawUrl.trimmed() : text;
-				selection.beginEditBlock();
-				selection.insertText(label, charFormatFor(m_currentStyle & md::style::kEmphasisMask, url, info, m_theme));
-				selection.setCharFormat(charFormatFor(m_currentStyle & md::style::kEmphasisMask, QString(), info, m_theme));
-				selection.endEditBlock();
-				updateState();
-				return;
-			}
+			return;
 		}
-
-		selection.beginEditBlock();
-		const int from = selection.selectionStart();
-		const int to = selection.selectionEnd();
-		QTextCursor cursor(m_document);
-		for (QTextBlock block = m_document->findBlock(from); block.isValid() && block.position() <= to; block = block.next())
+		const Edit edit(*this);
+		if (!range)
 		{
-			const BlockInfo info = blockInfo(block);
-			if (!isTextKind(info.kind))
+			const std::u32string label = text::toUtf32(text.empty() ? std::string_view(trimmed) : text);
+			m_document.insert(m_selection.cursor, label, {m_currentStyle & md::style::kEmphasisMask, link});
+			const int position = m_selection.cursor + static_cast<int>(label.size());
+			m_selection = {position, position};
+			return;
+		}
+		m_document.changeFormat(range->first, range->second,
+			[&](const BlockInfo &info, CharFormat &format)
 			{
-				continue;
-			}
-			std::vector<std::tuple<int, int, std::uint32_t>> pieces;
-			for (auto it = block.begin(); !it.atEnd(); ++it)
-			{
-				const QTextFragment fragment = it.fragment();
-				const int start = std::max(from, fragment.position());
-				const int end = std::min(to, fragment.position() + fragment.length());
-				if (start < end)
+				if (info.isText())
 				{
-					pieces.emplace_back(start, end, styleOf(fragment.charFormat(), info));
+					format.link = link;
 				}
 			}
-			for (const auto &[start, end, style] : pieces)
-			{
-				cursor.setPosition(start);
-				cursor.setPosition(end, QTextCursor::KeepAnchor);
-				cursor.setCharFormat(charFormatFor(style, url, info, m_theme));
-			}
-		}
-		selection.endEditBlock();
-		updateState();
+		);
 	}
 
 	void EditorController::removeLink()
 	{
-		if (m_plainText)
+		std::optional<std::pair<int, int>> range = linkRange(m_selection.cursor);
+		if (hasSelection())
+		{
+			range = {selectionStart(), selectionEnd()};
+		}
+		if (m_plainText || !range)
 		{
 			return;
 		}
-		if (!m_document)
-		{
-			return;
-		}
-		QTextCursor selection = selectionCursor();
-		if (!selection.hasSelection())
-		{
-			selection = linkRange(selection.position());
-		}
-		if (selection.isNull() || !selection.hasSelection())
-		{
-			return;
-		}
-
-		Applying const guard(m_applying);
-		selection.beginEditBlock();
-		const int from = selection.selectionStart();
-		const int to = selection.selectionEnd();
-		QTextCursor cursor(m_document);
-		for (QTextBlock block = m_document->findBlock(from); block.isValid() && block.position() <= to; block = block.next())
-		{
-			const BlockInfo info = blockInfo(block);
-			std::vector<std::tuple<int, int, std::uint32_t>> pieces;
-			for (auto it = block.begin(); !it.atEnd(); ++it)
-			{
-				const QTextFragment fragment = it.fragment();
-				const int start = std::max(from, fragment.position());
-				const int end = std::min(to, fragment.position() + fragment.length());
-				if (start < end)
-				{
-					pieces.emplace_back(start, end, styleOf(fragment.charFormat(), info));
-				}
-			}
-			for (const auto &[start, end, style] : pieces)
-			{
-				cursor.setPosition(start);
-				cursor.setPosition(end, QTextCursor::KeepAnchor);
-				cursor.setCharFormat(charFormatFor(style, QString(), info, m_theme));
-			}
-		}
-		selection.endEditBlock();
-		updateState();
+		const Edit edit(*this);
+		m_document.changeFormat(range->first, range->second, [](const BlockInfo &, CharFormat &format) { format.link = 0; });
 	}
 
 	void EditorController::indent()
@@ -853,7 +853,7 @@ namespace sn::editor
 			{
 				if (info.isListItem())
 				{
-					info.listLevel = std::min(info.listLevel + 1, 8);
+					info.listLevel = std::min(info.listLevel + 1, kMaxListLevel);
 				}
 			}
 		);
@@ -868,607 +868,321 @@ namespace sn::editor
 		modifyBlocks(
 			[](BlockInfo &info)
 			{
-				if (!info.isListItem())
+				if (info.isListItem() && info.listLevel > 1)
 				{
-					return;
+					--info.listLevel;
 				}
-				if (info.listLevel > 1)
+				else if (info.isListItem())
 				{
-					info.listLevel -= 1;
-				}
-				else
-				{
-					info.list = ListKind::None;
-					info.task = TaskState::None;
-					info.listLevel = 0;
-					info.indent = 0;
+					leaveList(info, 0);
 				}
 			}
 		);
 	}
 
-	bool EditorController::handleTab(bool shift)
+	void EditorController::insertTab(bool shift)
 	{
-		if (m_plainText)
-		{
-			return false;
-		}
-		if (!m_document)
-		{
-			return false;
-		}
+		const auto [first, last] = selectedBlocks();
 		bool anyList = false;
-		for (const QTextBlock &block : selectedBlocks())
+		for (int index = first; index <= last && !m_plainText; ++index)
 		{
-			anyList = anyList || blockInfo(block).isListItem();
+			anyList = anyList || m_document.block(index).info.isListItem();
 		}
-		if (!anyList)
+		if (anyList)
 		{
-			return false;
+			shift ? outdent() : indent();
 		}
-		shift ? outdent() : indent();
-		return true;
+		else if (!shift)
+		{
+			insertText(U"\t", true);
+		}
 	}
 
-	bool EditorController::handleReturn(bool shift)
+	void EditorController::insertReturn(bool shift)
 	{
+		const Edit edit(*this);
+		if (hasSelection())
+		{
+			removeSelection();
+		}
+		const int position = m_selection.cursor;
+		const int index = m_document.blockIndex(position);
+		const int start = m_document.blockStart(index);
+		const TextBlock block = m_document.block(index);
+		const BlockInfo &info = block.info;
+		const bool atStart = position == start;
+		const bool atEnd = position == start + block.length();
+		const std::uint32_t emphasis = m_currentStyle & md::style::kEmphasisMask;
+		const auto moveTo = [&](int target) { m_selection = {target, target}; };
+		const auto replaceWith = [&](const BlockInfo &changed)
+		{
+			TextBlock empty;
+			empty.info = changed;
+			m_document.replaceBlocks(index, 1, {std::move(empty)});
+			moveTo(start);
+		};
+		m_pendingStyle.reset();
+
 		if (m_plainText)
 		{
-			return false;
+			m_document.split(position, info);
+			moveTo(position + 1);
+			return;
 		}
-		if (!m_document)
+		if (info.isCode())
 		{
-			return false;
-		}
-		QTextCursor cursor = selectionCursor();
-		const QTextBlock block = cursor.block();
-		const BlockInfo info = blockInfo(block);
-		const bool code = info.kind == BlockKind::CodeBlock || info.kind == BlockKind::Raw;
-
-		if (shift && !code)
-		{
-			return false; // default: line break inside the paragraph
-		}
-		if (cursor.hasSelection() && !code)
-		{
-			return false;
-		}
-
-		Applying const guard(m_applying);
-		cursor.beginEditBlock();
-		auto done = [&]
-		{
-			syncLists(m_document, m_theme);
-			cursor.endEditBlock();
-			finishStructuralChange();
-			return true;
-		};
-
-		if (code)
-		{
-			if (cursor.hasSelection())
-			{
-				cursor.removeSelectedText();
-			}
-			const QString text = block.text();
-			const bool atEnd = cursor.position() == blockEnd(block);
-			if (!shift && atEnd && text.endsWith(QChar(QChar::LineSeparator)))
+			if (!shift && atEnd && block.text.ends_with(U'\n'))
 			{
 				// return on an empty last line leaves the code block
-				cursor.deletePreviousChar();
-				const BlockInfo paragraph = paragraphLike(info);
-				cursor.insertBlock(blockFormatFor(paragraph, m_theme), charFormatFor(md::style::kNone, QString(), paragraph, m_theme));
+				m_document.remove(position - 1, position);
+				m_document.split(position - 1, paragraphLike(info));
+				moveTo(position);
+				return;
 			}
-			else
-			{
-				cursor.insertText(QString(QChar(QChar::LineSeparator)));
-			}
-			return done();
+			m_document.insert(position, U"\n", {});
+			moveTo(position + 1);
+			return;
 		}
-
-		const QString text = block.text();
-		const bool atEnd = cursor.position() == blockEnd(block);
-		const bool atStart = cursor.position() == block.position();
-
+		if (shift && info.isText())
+		{
+			m_document.insert(position, U"\n", {});
+			moveTo(position + 1);
+			return;
+		}
 		if (info.kind == BlockKind::Paragraph && !info.isListItem() && atEnd)
 		{
-			static const QRegularExpression fence(QStringLiteral("^```\\s*([^`\\s]*)\\s*$"));
-			static const QRegularExpression rule(QStringLiteral("^(-{3,}|\\*{3,}|_{3,})$"));
-			if (const auto match = fence.match(text); match.hasMatch())
+			if (const std::optional<std::string> language = fenceLanguage(block.text))
 			{
-				BlockInfo codeInfo = paragraphLike(info);
-				codeInfo.kind = BlockKind::CodeBlock;
-				codeInfo.codeInfo = match.captured(1);
-				cursor.movePosition(QTextCursor::StartOfBlock);
-				cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-				cursor.removeSelectedText();
-				cursor.setBlockFormat(blockFormatFor(codeInfo, m_theme));
-				cursor.setBlockCharFormat(charFormatFor(md::style::kNone, QString(), codeInfo, m_theme));
-				return done();
+				BlockInfo code = paragraphLike(info);
+				code.kind = BlockKind::CodeBlock;
+				code.codeInfo = *language;
+				replaceWith(code);
+				return;
 			}
-			if (rule.match(text).hasMatch())
+			if (isRuleText(block.text))
 			{
-				BlockInfo ruleInfo;
-				ruleInfo.kind = BlockKind::Rule;
-				ruleInfo.quoteDepth = info.quoteDepth;
-				cursor.movePosition(QTextCursor::StartOfBlock);
-				cursor.movePosition(QTextCursor::EndOfBlock, QTextCursor::KeepAnchor);
-				cursor.removeSelectedText();
-				cursor.setBlockFormat(blockFormatFor(ruleInfo, m_theme));
-				const BlockInfo paragraph = paragraphLike(info);
-				cursor.insertBlock(blockFormatFor(paragraph, m_theme), charFormatFor(md::style::kNone, QString(), paragraph, m_theme));
-				return done();
+				BlockInfo rule;
+				rule.kind = BlockKind::Rule;
+				rule.quoteDepth = info.quoteDepth;
+				replaceWith(rule);
+				m_document.split(start, paragraphLike(info));
+				moveTo(start + 1);
+				return;
 			}
 		}
-
-		if (info.isListItem() && text.isEmpty())
+		if (block.text.empty() && info.isListItem())
 		{
 			BlockInfo changed = info;
 			if (info.listLevel > 1)
 			{
-				changed.listLevel -= 1;
+				--changed.listLevel;
 			}
 			else
 			{
-				changed.list = ListKind::None;
-				changed.task = TaskState::None;
-				changed.listLevel = 0;
-				changed.indent = 0;
+				leaveList(changed, 0);
 			}
-			pinCaret(cursor);
-			cursor.setBlockFormat(blockFormatFor(changed, m_theme));
-			return done();
+			m_document.setInfo(index, changed);
+			return;
 		}
-
-		if (!info.isListItem() && info.quoteDepth > 0 && text.isEmpty() && info.kind == BlockKind::Paragraph)
+		if (block.text.empty() && info.kind == BlockKind::Paragraph && info.quoteDepth > 0)
 		{
 			BlockInfo changed = info;
-			changed.quoteDepth -= 1;
-			pinCaret(cursor);
-			cursor.setBlockFormat(blockFormatFor(changed, m_theme));
-			normalizeBlock(block, m_theme);
-			return done();
+			--changed.quoteDepth;
+			m_document.setInfo(index, changed);
+			return;
 		}
-
-		if (info.kind == BlockKind::Heading && (atEnd || atStart) && !text.isEmpty())
+		if (info.kind == BlockKind::Rule)
 		{
-			BlockInfo const paragraph = paragraphLike(info);
-			if (atEnd)
-			{
-				cursor.insertBlock(blockFormatFor(paragraph, m_theme), charFormatFor(md::style::kNone, QString(), paragraph, m_theme));
-			}
-			else
-			{
-				cursor.insertBlock(block.blockFormat(), block.charFormat());
-				QTextCursor previous(m_document->findBlock(cursor.position()).previous());
-				previous.setBlockFormat(blockFormatFor(paragraph, m_theme));
-				previous.setBlockCharFormat(charFormatFor(md::style::kNone, QString(), paragraph, m_theme));
-			}
-			return done();
+			m_document.split(start + block.length(), paragraphLike(info));
+			moveTo(start + block.length() + 1);
+			return;
 		}
 
+		BlockInfo next = info;
+		if (info.kind == BlockKind::Heading && !block.text.empty() && atStart)
+		{
+			// the heading moves down, an empty paragraph stays above it
+			m_document.split(position, info);
+			m_document.setInfo(index, paragraphLike(info));
+			moveTo(position + 1);
+			return;
+		}
 		if (info.isListItem())
 		{
-			QTextBlockFormat format = block.blockFormat();
-			BlockInfo itemInfo = info;
-			itemInfo.kind = BlockKind::Paragraph;
-			if (info.task != TaskState::None)
-			{
-				itemInfo.task = TaskState::Unchecked;
-				format.setProperty(prop::kTask, static_cast<int>(TaskState::Unchecked));
-			}
-			if (info.kind == BlockKind::Heading)
-			{
-				format = blockFormatFor(itemInfo, m_theme);
-			}
-			QTextCharFormat charFormat = cursor.charFormat();
-			charFormat.setAnchor(false);
-			charFormat.clearProperty(QTextFormat::AnchorHref);
-			cursor.insertBlock(format, charFormatFor(styleOf(charFormat, itemInfo) & md::style::kEmphasisMask, QString(), itemInfo, m_theme));
-			return done();
+			next.kind = BlockKind::Paragraph;
+			next.headingLevel = 0;
+			next.task = info.task == TaskState::None ? TaskState::None : TaskState::Unchecked;
 		}
-
-		cursor.endEditBlock();
-		return false;
+		else if (info.kind == BlockKind::Heading && atEnd)
+		{
+			next = paragraphLike(info);
+		}
+		m_document.split(position, next);
+		moveTo(position + 1);
+		if (atEnd && emphasis != 0 && info.kind != BlockKind::Heading)
+		{
+			m_pendingStyle = emphasis; // writing goes on in the same style
+		}
 	}
 
-	bool EditorController::handleBackspace()
+	void EditorController::backspace(bool word)
 	{
-		if (m_plainText)
+		if (hasSelection())
 		{
-			return false;
+			removeSelection();
+			return;
 		}
-		if (!m_document)
+		const int position = m_selection.cursor;
+		const int index = m_document.blockIndex(position);
+		const BlockInfo info = m_document.block(index).info;
+		if (!m_plainText && position == m_document.blockStart(index))
 		{
-			return false;
+			// the formatting of a line goes first
+			BlockInfo changed = info;
+			if (info.isListItem())
+			{
+				leaveList(changed, info.listLevel - 1);
+			}
+			else if (info.kind != BlockKind::Paragraph)
+			{
+				changed.kind = BlockKind::Paragraph;
+				changed.headingLevel = 0;
+				changed.codeInfo.clear();
+			}
+			else if (info.quoteDepth > 0)
+			{
+				--changed.quoteDepth;
+			}
+			else if (info.indent > 0)
+			{
+				--changed.indent;
+			}
+			const Edit edit(*this);
+			if (changed != info)
+			{
+				m_document.setInfo(index, changed);
+				return;
+			}
+			if (index > 0 && m_document.block(index - 1).info.kind == BlockKind::Rule && m_document.block(index - 1).text.empty())
+			{
+				// an empty line behind a separator goes with it
+				const bool dropLine = m_document.block(index).text.empty() && index > 1 && index + 1 == m_document.blockCount();
+				m_document.replaceBlocks(index - 1, dropLine ? 2 : 1, {});
+				const int target = dropLine ? m_document.blockEnd(index - 2) : m_document.blockStart(index - 1);
+				m_selection = {target, target};
+				return;
+			}
 		}
-		QTextCursor cursor = selectionCursor();
-		if (cursor.hasSelection())
+		const int from = word ? wordLeft(position) : characterLeft(position);
+		if (from == position)
 		{
-			return false;
+			return;
 		}
-		const QTextBlock block = cursor.block();
-		if (cursor.position() != block.position())
+		const std::optional<std::uint32_t> style = m_currentStyle & kInlineStyles;
 		{
-			return false;
+			const Edit edit(*this, !word);
+			m_document.remove(from, position);
+			m_selection = {from, from};
+			m_pendingStyle.reset();
 		}
+		if (m_document.block(m_document.blockIndex(from)).text.empty() && *style != 0)
+		{
+			m_pendingStyle = style;
+			updateState();
+		}
+	}
 
-		const BlockInfo info = blockInfo(block);
-		BlockInfo changed = info;
-		if (info.isListItem())
+	void EditorController::deleteForward(bool word)
+	{
+		if (hasSelection())
 		{
-			changed.indent = info.listLevel - 1;
-			changed.list = ListKind::None;
-			changed.task = TaskState::None;
-			changed.listLevel = 0;
+			removeSelection();
+			return;
 		}
-		else if (info.kind == BlockKind::Heading || info.kind == BlockKind::CodeBlock || info.kind == BlockKind::Raw || info.kind == BlockKind::Rule)
+		const int position = m_selection.cursor;
+		const int to = word ? wordRight(position) : characterRight(position);
+		if (to == position)
 		{
-			changed.kind = BlockKind::Paragraph;
-			changed.headingLevel = 0;
-			changed.codeInfo.clear();
+			return;
 		}
-		else if (info.quoteDepth > 0)
-		{
-			changed.quoteDepth -= 1;
-		}
-		else if (info.indent > 0)
-		{
-			changed.indent -= 1;
-		}
-
-		Applying const guard(m_applying);
-		if (!sameInfo(changed, info))
-		{
-			cursor.beginEditBlock();
-			pinCaret(cursor);
-			cursor.setBlockFormat(blockFormatFor(changed, m_theme));
-			normalizeBlock(block, m_theme, &info);
-			syncLists(m_document, m_theme);
-			cursor.endEditBlock();
-			finishStructuralChange();
-			return true;
-		}
-
-		// backspace after a separator removes the separator
-		const QTextBlock previous = block.previous();
-		if (previous.isValid() && blockInfo(previous).kind == BlockKind::Rule)
-		{
-			cursor.beginEditBlock();
-			QTextCursor remove(previous);
-			remove.setPosition(block.position(), QTextCursor::KeepAnchor);
-			remove.removeSelectedText();
-			QTextCursor merged(m_document->findBlock(remove.position()));
-			merged.setBlockFormat(blockFormatFor(info, m_theme));
-			normalizeBlock(merged.block(), m_theme, &info);
-			syncLists(m_document, m_theme);
-			cursor.endEditBlock();
-			finishStructuralChange();
-			return true;
-		}
-		return false;
+		const Edit edit(*this);
+		m_document.remove(position, to);
 	}
 
 	bool EditorController::isTaskItemAt(int position) const
 	{
-		if (m_plainText)
-		{
-			return false;
-		}
-		if (!m_document)
-		{
-			return false;
-		}
-		return blockInfo(m_document->findBlock(position)).task != TaskState::None;
-	}
-
-	int EditorController::blockStartAt(int position) const
-	{
-		if (!m_document)
-		{
-			return 0;
-		}
-		return m_document->findBlock(position).position();
+		return !m_plainText && m_document.block(m_document.blockIndex(position)).info.task != TaskState::None;
 	}
 
 	bool EditorController::toggleTaskAt(int position)
 	{
-		if (m_plainText)
+		if (!isTaskItemAt(position))
 		{
 			return false;
 		}
-		if (!m_document)
-		{
-			return false;
-		}
-		const QTextBlock block = m_document->findBlock(position);
-		BlockInfo info = blockInfo(block);
-		if (info.task == TaskState::None)
-		{
-			return false;
-		}
+		const Edit edit(*this);
+		const int index = m_document.blockIndex(position);
+		BlockInfo info = m_document.block(index).info;
 		info.task = info.task == TaskState::Checked ? TaskState::Unchecked : TaskState::Checked;
-		Applying const guard(m_applying);
-		QTextCursor cursor = caret();
-		cursor.beginEditBlock();
-		pinCaret(cursor);
-		cursor.setPosition(block.position());
-		QTextBlockFormat format = block.blockFormat();
-		format.setProperty(prop::kTask, static_cast<int>(info.task));
-		cursor.setBlockFormat(format);
-		normalizeBlock(block, m_theme);
-		cursor.endEditBlock();
-		finishStructuralChange();
+		m_document.setInfo(index, info);
 		return true;
 	}
 
-	void EditorController::onContentsChange(int position, int removed, int added)
+	bool EditorController::tryMarkdownShortcut()
 	{
-		if (m_loading)
-		{
-			return;
-		}
-		emit contentModified();
-		scheduleDecorations();
-		if (m_applying || m_plainText)
-		{
-			return;
-		}
-
-		// qt may report a whole block as changed, rely on net growth and the cursor (updated before queued calls run)
-		const int growth = added - removed;
-		if (m_pendingActive && growth > 0 && position <= m_pendingEnd)
-		{
-			m_pendingEnd += growth;
-			QTimer::singleShot(0, this, &EditorController::applyPendingFormat);
-		}
-		if (growth == 1)
-		{
-			QTimer::singleShot(0, this, [this] { tryMarkdownShortcut(m_cursor - 1); });
-		}
-	}
-
-	void EditorController::applyPendingFormat()
-	{
-		if (!m_document || !m_pendingActive || m_pendingEnd <= m_pendingStart)
-		{
-			return;
-		}
-		Applying const guard(m_applying);
-		QTextCursor cursor = caret();
-		cursor.beginEditBlock();
-		const int from = m_pendingStart;
-		const int to = std::min(m_pendingEnd, m_document->characterCount() - 1);
-		for (QTextBlock block = m_document->findBlock(from); block.isValid() && block.position() <= to; block = block.next())
-		{
-			const BlockInfo info = blockInfo(block);
-			if (!isTextKind(info.kind))
-			{
-				continue;
-			}
-			std::vector<std::tuple<int, int, std::uint32_t, QString>> pieces;
-			for (auto it = block.begin(); !it.atEnd(); ++it)
-			{
-				const QTextFragment fragment = it.fragment();
-				const int start = std::max(from, fragment.position());
-				const int end = std::min(to, fragment.position() + fragment.length());
-				if (start >= end)
-				{
-					continue;
-				}
-				const QTextCharFormat format = fragment.charFormat();
-				const std::uint32_t style = (styleOf(format, info) & ~(md::style::kEmphasisMask | md::style::kCode)) | m_pendingStyle;
-				pieces.emplace_back(start, end, style, format.isAnchor() ? format.anchorHref() : QString());
-			}
-			for (const auto &[start, end, style, href] : pieces)
-			{
-				cursor.setPosition(start);
-				cursor.setPosition(end, QTextCursor::KeepAnchor);
-				cursor.setCharFormat(charFormatFor(style, href, info, m_theme));
-			}
-		}
-		cursor.endEditBlock();
-		m_pendingActive = false;
-		updateState();
-	}
-
-	bool EditorController::tryMarkdownShortcut(int position)
-	{
-		if (!m_document || position < 0 || position >= m_document->characterCount() || m_document->characterAt(position) != QLatin1Char(' ') || m_selectionStart != m_selectionEnd)
+		const int index = m_document.blockIndex(m_selection.cursor);
+		const int start = m_document.blockStart(index);
+		const TextBlock &block = m_document.block(index);
+		const int length = m_selection.cursor - start - 1;
+		if (m_plainText || block.info.kind != BlockKind::Paragraph || length < 1 || length > 6)
 		{
 			return false;
 		}
-		const QTextBlock block = m_document->findBlock(position);
-		const BlockInfo info = blockInfo(block);
-		if (info.kind != BlockKind::Paragraph)
+		const std::string prefix = text::toUtf8(block.text.substr(0, static_cast<std::size_t>(length)));
+		const bool plain = !block.info.isListItem();
+		BlockInfo changed = block.info;
+		const auto startList = [&](ListKind kind)
 		{
-			return false;
-		}
-		const QString prefix = block.text().left(position - block.position());
-		if (prefix.isEmpty() || prefix.size() > 6)
-		{
-			return false;
-		}
-
-		static const QRegularExpression heading(QStringLiteral("^(#{1,6})$"));
-		static const QRegularExpression bullet(QStringLiteral("^[-*+]$"));
-		static const QRegularExpression ordered(QStringLiteral("^(\\d{1,4})[.)]$"));
-		static const QRegularExpression task(QStringLiteral("^\\[( |x|X)?\\]$"));
-
-		BlockInfo changed = info;
-		if (const auto headingMatch = heading.match(prefix); headingMatch.hasMatch() && !info.isListItem())
+			if (plain)
+			{
+				changed.listLevel = block.info.indent + 1;
+				changed.indent = 0;
+			}
+			changed.list = kind;
+		};
+		const std::string digits = prefix.substr(0, prefix.size() - 1);
+		const bool number = !digits.empty() && digits.size() <= 4 && digits.find_first_not_of("0123456789") == std::string::npos && (prefix.back() == '.' || prefix.back() == ')');
+		if (plain && prefix.find_first_not_of('#') == std::string::npos)
 		{
 			changed.kind = BlockKind::Heading;
-			changed.headingLevel = static_cast<int>(headingMatch.captured(1).size());
+			changed.headingLevel = length;
 		}
-		else if (bullet.match(prefix).hasMatch() && !info.isListItem())
+		else if (plain && (prefix == "-" || prefix == "*" || prefix == "+"))
 		{
-			changed.list = ListKind::Bullet;
-			changed.listLevel = info.indent + 1;
+			startList(ListKind::Bullet);
 		}
-		else if (const auto orderedMatch = ordered.match(prefix); orderedMatch.hasMatch() && !info.isListItem())
+		else if (plain && number)
 		{
-			changed.list = ListKind::Ordered;
-			changed.listLevel = info.indent + 1;
-			changed.listStart = orderedMatch.captured(1).toInt();
+			startList(ListKind::Ordered);
+			changed.listStart = std::stoi(digits);
 		}
-		else if (const auto taskMatch = task.match(prefix); taskMatch.hasMatch())
+		else if (prefix == "[]" || prefix == "[ ]" || prefix == "[x]" || prefix == "[X]")
 		{
-			if (!info.isListItem())
-			{
-				changed.listLevel = info.indent + 1;
-			}
-			changed.list = ListKind::Bullet;
-			changed.task = taskMatch.captured(1).compare(QLatin1String("x"), Qt::CaseInsensitive) == 0 ? TaskState::Checked : TaskState::Unchecked;
+			startList(ListKind::Bullet);
+			changed.task = prefix == "[x]" || prefix == "[X]" ? TaskState::Checked : TaskState::Unchecked;
 		}
-		else if (prefix == QLatin1String(">"))
+		else if (prefix == ">")
 		{
-			changed.quoteDepth += 1;
+			++changed.quoteDepth;
 		}
 		else
 		{
 			return false;
 		}
-
-		applyMarkdownShortcut(block.position(), static_cast<int>(prefix.size()) + 1, changed, info);
+		const Edit edit(*this);
+		m_document.remove(start, m_selection.cursor);
+		m_document.setInfo(index, changed);
+		m_selection = {start, start};
 		return true;
-	}
-
-	void EditorController::applyMarkdownShortcut(int blockPosition, int prefixLength, const BlockInfo &info, const BlockInfo &previous)
-	{
-		Applying const guard(m_applying);
-		QTextCursor cursor = caret();
-		cursor.beginEditBlock();
-		cursor.setPosition(blockPosition);
-		cursor.setPosition(blockPosition + prefixLength, QTextCursor::KeepAnchor);
-		cursor.removeSelectedText();
-		cursor.setBlockFormat(blockFormatFor(info, m_theme));
-		normalizeBlock(cursor.block(), m_theme, &previous);
-		syncLists(m_document, m_theme);
-		cursor.endEditBlock();
-		finishStructuralChange();
-	}
-
-	void EditorController::normalizeRange(int from, int to)
-	{
-		if (!m_document)
-		{
-			return;
-		}
-		if (m_plainText)
-		{
-			// pasted rich text becomes plain text
-			Applying const guard(m_applying);
-			QTextCursor cursor = caret();
-			cursor.beginEditBlock();
-			cursor.setPosition(std::clamp(from, 0, m_document->characterCount() - 1));
-			cursor.setPosition(std::clamp(to, 0, m_document->characterCount() - 1), QTextCursor::KeepAnchor);
-			cursor.setBlockFormat(plainBlockFormat());
-			cursor.setCharFormat(plainCharFormat());
-			cursor.endEditBlock();
-			scheduleDecorations();
-			return;
-		}
-		Applying const guard(m_applying);
-		QTextCursor cursor = caret();
-		cursor.beginEditBlock();
-		pinCaret(cursor);
-		for (QTextBlock block = m_document->findBlock(from); block.isValid() && block.position() <= to; block = block.next())
-		{
-			const BlockInfo info = blockInfo(block);
-			QTextCursor blockCursor(block);
-			blockCursor.setBlockFormat(blockFormatFor(info, m_theme));
-			normalizeBlock(block, m_theme);
-		}
-		syncLists(m_document, m_theme);
-		cursor.endEditBlock();
-		finishStructuralChange();
-	}
-
-	void EditorController::scheduleDecorations()
-	{
-		if (m_decorationsScheduled)
-		{
-			return;
-		}
-		m_decorationsScheduled = true;
-		QTimer::singleShot(0, this,
-			[this]
-			{
-				m_decorationsScheduled = false;
-				updateDecorations();
-			}
-		);
-	}
-
-	void EditorController::updateDecorations()
-	{
-		QVariantList list;
-		int words = 0;
-		if (m_document)
-		{
-			struct Run
-			{
-				int start = -1;
-				int end = -1;
-			};
-
-			std::vector<Run> quoteRuns; // index = depth - 1
-			auto closeRuns = [&](std::size_t keep)
-			{
-				while (quoteRuns.size() > keep)
-				{
-					const Run run = quoteRuns.back();
-					list << QVariantMap{{QStringLiteral("type"), QStringLiteral("quote")}, {QStringLiteral("start"), run.start}, {QStringLiteral("end"), run.end}, {QStringLiteral("depth"), static_cast<int>(quoteRuns.size())}};
-					quoteRuns.pop_back();
-				}
-			};
-
-			bool inWord = false;
-			for (QTextBlock block = m_document->begin(); block.isValid(); block = block.next())
-			{
-				const BlockInfo info = blockInfo(block);
-				closeRuns(static_cast<std::size_t>(info.quoteDepth));
-				while (static_cast<int>(quoteRuns.size()) < info.quoteDepth)
-				{
-					quoteRuns.push_back({block.position(), blockEnd(block)});
-				}
-				for (auto &run : quoteRuns)
-				{
-					run.end = blockEnd(block);
-				}
-
-				if (info.kind == BlockKind::Rule)
-				{
-					list << QVariantMap{{QStringLiteral("type"), QStringLiteral("rule")}, {QStringLiteral("start"), block.position()}, {QStringLiteral("end"), blockEnd(block)}, {QStringLiteral("depth"), info.quoteDepth}};
-				}
-				else if (info.kind == BlockKind::CodeBlock || info.kind == BlockKind::Raw)
-				{
-					list << QVariantMap{{QStringLiteral("type"), QStringLiteral("code")}, {QStringLiteral("start"), block.position()}, {QStringLiteral("end"), blockEnd(block)}, {QStringLiteral("depth"), info.quoteDepth}};
-				}
-				if (info.task != TaskState::None)
-				{
-					list << QVariantMap{{QStringLiteral("type"), QStringLiteral("task")}, {QStringLiteral("start"), block.position()}, {QStringLiteral("end"), blockEnd(block)}, {QStringLiteral("checked"), info.task == TaskState::Checked}};
-				}
-				for (const QChar ch : block.text())
-				{
-					const bool letter = ch.isLetterOrNumber();
-					if (letter && !inWord)
-					{
-						++words;
-					}
-					inWord = letter || (inWord && (ch == QLatin1Char('\'') || ch == QChar(0x2019)));
-				}
-				inWord = false;
-			}
-			closeRuns(0);
-		}
-		m_decorations = list;
-		emit decorationsChanged();
-		if (words != m_wordCount)
-		{
-			m_wordCount = words;
-			emit statisticsChanged();
-		}
 	}
 }

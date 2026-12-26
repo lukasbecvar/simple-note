@@ -24,14 +24,7 @@ include(GNUInstallDirs)
 include(cmake/CompilerWarnings.cmake)
 include(cmake/Dependencies.cmake)
 
-find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Quick QuickControls2)
-qt_standard_project_setup(REQUIRES 6.8)
-
 add_subdirectory(src)
-
-if(SIMPLENOTE_BUILD_APP)
-    add_subdirectory(ui)
-endif()
 
 if(SIMPLENOTE_BUILD_TESTS)
     enable_testing()

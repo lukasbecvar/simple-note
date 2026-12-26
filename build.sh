@@ -16,7 +16,7 @@ DOCKER="${DOCKER:-auto}"
 DOCKER_CPUS="${DOCKER_CPUS:-2}"
 DOCKER_MEMORY="${DOCKER_MEMORY:-4g}"
 REBUILD_IMAGE=0
-DOCKER_IMAGE="${DOCKER_IMAGE:-simple-note-build-debian}"
+DOCKER_IMAGE="${DOCKER_IMAGE:-simple-note-build-native}"
 CMAKE_EXTRA=()
 
 usage() {
@@ -43,7 +43,7 @@ Options:
       --                   Pass remaining arguments directly to cmake
   -h, --help               Show this help
 
-By default, Docker is used automatically when the host has no Qt 6 development files.
+By default, Docker is used automatically when the host has no SDL3, FreeType, HarfBuzz and Fontconfig development files.
 
 Environment overrides:
   BUILD_DIR BUILD_TYPE GENERATOR JOBS WERROR BUILD_TESTING VERSION DOCKER DOCKER_IMAGE DOCKER_CPUS DOCKER_MEMORY
@@ -61,15 +61,9 @@ need_value() {
     fi
 }
 
-host_has_qt() {
-    # Qt 6 development files (CMake package configs) for the modules we need.
-    local dir
-    for dir in /usr/lib/*/cmake /usr/lib64/cmake /usr/lib/cmake /usr/local/lib/cmake $(tr ":" " " <<<"${CMAKE_PREFIX_PATH:-}"); do
-        if [[ -f "$dir/Qt6Quick/Qt6QuickConfig.cmake" || -f "$dir/lib/cmake/Qt6Quick/Qt6QuickConfig.cmake" ]]; then
-            return 0
-        fi
-    done
-    return 1
+host_has_libraries() {
+    # development files of the libraries the application needs
+    command -v pkg-config >/dev/null 2>&1 && pkg-config --exists sdl3 freetype2 harfbuzz fontconfig
 }
 
 while (($#)); do
@@ -114,7 +108,7 @@ fi
 if [[ -n "${SIMPLENOTE_IN_DOCKER:-}" || -f /.dockerenv ]]; then
     DOCKER=0
 elif [[ "$DOCKER" == "auto" ]]; then
-    if host_has_qt; then
+    if host_has_libraries; then
         DOCKER=0
     elif command -v docker >/dev/null 2>&1; then
         DOCKER=1
@@ -211,8 +205,7 @@ printf '==> Building\n'
 
 if ((RUN_TESTS)); then
     printf '==> Testing\n'
-    QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
-        ctest --test-dir "$BUILD_DIR" --output-on-failure ${CTEST_ARGS:-}
+    ctest --test-dir "$BUILD_DIR" --output-on-failure ${CTEST_ARGS:-}
 fi
 
 binary="$BUILD_DIR/src/simple-note"

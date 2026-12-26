@@ -1,68 +1,50 @@
 // app controller: notes folder, autosave, external changes, file operations
-#include "QtStringMaker.h"
+#include "TemporaryFolder.h"
 #include "core/AppController.h"
 #include "notes/NoteFile.h"
-#include <QCoreApplication>
-#include <QDir>
-#include <QElapsedTimer>
-#include <QFile>
-#include <QTemporaryDir>
-#include <QTextCursor>
-#include <QTextDocument>
-#include <QThread>
-#include <QUrl>
+#include "platform/Paths.h"
 #include <catch2/catch_test_macros.hpp>
 
 using namespace sn;
 
 namespace
 {
-	QString readText(const QString &path)
+	std::string readText(const std::string &path)
 	{
-		QFile f(path);
-		if (!f.open(QIODevice::ReadOnly))
-		{
-			return {};
-		}
-		return QString::fromUtf8(f.readAll());
+		std::string content;
+		return notes::readFile(notes::pathFromUtf8(path), &content, nullptr) ? content : std::string();
 	}
 
-	void writeText(const QString &path, const QString &text)
+	void writeText(const std::string &path, const std::string &text)
 	{
-		REQUIRE(notes::writeFileAtomic(notes::pathFromUtf8(path.toStdString()), text.toStdString(), nullptr));
+		REQUIRE(notes::writeFileAtomic(notes::pathFromUtf8(path), text, nullptr));
 	}
 
 	template <typename Pred>
 	bool waitFor(Pred pred, int ms = 3000)
 	{
-		QElapsedTimer timer;
-		timer.start();
-		while (!pred() && timer.elapsed() < ms)
+		for (int waited = 0; !pred() && waited < ms; waited += 10)
 		{
-			QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
-			QThread::msleep(5);
+			EventLoop::instance().processFor(10);
 		}
 		return pred();
 	}
 
 	struct App
 	{
-		QTemporaryDir dir;
-		Settings settings{dir.filePath(QStringLiteral("settings.ini")), nullptr};
-		QTextDocument doc;
+		TemporaryFolder dir;
+		Settings settings{dir.filePath("settings.ini")};
 		std::unique_ptr<AppController> app;
-		QString notes = dir.filePath(QStringLiteral("notes"));
+		std::string notes = dir.filePath("notes");
 		App()
 		{
 			app = std::make_unique<AppController>(&settings);
 			app->setAutosaveDelay(10);
-			app->editor()->setDocument(&doc);
 		}
-		void type(const QString &text)
+		void type(const std::string &text)
 		{
-			QTextCursor c(&doc);
-			c.movePosition(QTextCursor::End);
-			c.insertText(text);
+			app->editor()->setCursor(app->editor()->document().length());
+			app->editor()->typeText(text);
 		}
 	};
 }
@@ -73,51 +55,51 @@ TEST_CASE("First launch: choosing a folder creates a welcome note", "[app]")
 	CHECK_FALSE(a.app->hasNotesDirectory());
 	REQUIRE(a.app->chooseNotesDirectory(a.notes));
 	CHECK(a.app->hasNotesDirectory());
-	CHECK(a.settings.notesDirectory() == QDir::cleanPath(a.notes));
-	CHECK(QFile::exists(a.notes + QStringLiteral("/Welcome.md")));
-	CHECK(a.app->currentNoteName() == QStringLiteral("Welcome"));
-	CHECK(a.doc.toPlainText().startsWith(QStringLiteral("Welcome to Simple Note")));
+	CHECK(a.settings.notesDirectory() == paths::clean(a.notes));
+	CHECK(paths::exists(a.notes + "/Welcome.md"));
+	CHECK(a.app->currentNoteName() == "Welcome");
+	CHECK(a.app->editor()->toPlainText().starts_with("Welcome to Simple Note"));
 	CHECK(a.app->saveState() == AppController::SaveState::Saved);
 }
 
 TEST_CASE("The notes folder and last note are remembered", "[app]")
 {
-	QTemporaryDir const dir;
-	const QString ini = dir.filePath(QStringLiteral("s.ini"));
-	const QString notes = dir.filePath(QStringLiteral("n"));
+	TemporaryFolder const dir;
+	const std::string ini = dir.filePath("s.ini");
+	const std::string notes = dir.filePath("n");
 	{
-		Settings settings(ini, nullptr);
+		Settings settings(ini);
 		AppController app(&settings);
 		app.chooseNotesDirectory(notes);
 		app.createNote();
-		CHECK(app.currentNoteName() == QStringLiteral("Untitled"));
+		CHECK(app.currentNoteName() == "Untitled");
 	}
-	Settings settings(ini, nullptr);
+	Settings settings(ini);
 	AppController const app(&settings);
-	CHECK(app.notesDirectory() == QDir::cleanPath(notes));
-	CHECK(app.currentNoteName() == QStringLiteral("Untitled"));
+	CHECK(app.notesDirectory() == paths::clean(notes));
+	CHECK(app.currentNoteName() == "Untitled");
 }
 
 TEST_CASE("Edits are saved automatically", "[app]")
 {
 	App a;
 	a.app->chooseNotesDirectory(a.notes);
-	const QString path = a.app->createNote();
+	const std::string path = a.app->createNote();
 	REQUIRE(a.app->currentNotePath() == path);
 
-	a.type(QStringLiteral("Hello *world*"));
+	a.type("Hello *world*");
 	CHECK(a.app->saveState() == AppController::SaveState::Unsaved);
 	REQUIRE(waitFor([&] { return a.app->saveState() == AppController::SaveState::Saved; }));
-	CHECK(readText(path) == QStringLiteral("Hello \\*world\\*\n"));
+	CHECK(readText(path) == "Hello \\*world\\*\n");
 }
 
 TEST_CASE("External changes reload a clean note", "[app]")
 {
 	App a;
 	a.app->chooseNotesDirectory(a.notes);
-	const QString path = a.app->createNote();
-	writeText(path, QStringLiteral("# Changed elsewhere\n"));
-	REQUIRE(waitFor([&] { return a.doc.toPlainText() == QStringLiteral("Changed elsewhere"); }));
+	const std::string path = a.app->createNote();
+	writeText(path, "# Changed elsewhere\n");
+	REQUIRE(waitFor([&] { return a.app->editor()->toPlainText() == "Changed elsewhere"; }));
 	CHECK(a.app->externalState() == AppController::ExternalState::NoExternalChange);
 }
 
@@ -125,30 +107,30 @@ TEST_CASE("Conflicting external changes are detected", "[app]")
 {
 	App a;
 	a.app->chooseNotesDirectory(a.notes);
-	const QString path = a.app->createNote();
+	const std::string path = a.app->createNote();
 	a.app->setAutosaveDelay(100000); // keep the edit unsaved
-	a.type(QStringLiteral("mine"));
-	writeText(path, QStringLiteral("theirs\n"));
+	a.type("mine");
+	writeText(path, "theirs\n");
 	REQUIRE(waitFor([&] { return a.app->externalState() == AppController::ExternalState::ExternalConflict; }));
 
 	SECTION("keep mine")
 	{
 		a.app->keepMine();
-		CHECK(readText(path) == QStringLiteral("mine\n"));
+		CHECK(readText(path) == "mine\n");
 		CHECK(a.app->externalState() == AppController::ExternalState::NoExternalChange);
 	}
 	SECTION("load theirs")
 	{
 		a.app->loadTheirs();
-		CHECK(a.doc.toPlainText() == QStringLiteral("theirs"));
-		CHECK(readText(path) == QStringLiteral("theirs\n"));
+		CHECK(a.app->editor()->toPlainText() == "theirs");
+		CHECK(readText(path) == "theirs\n");
 	}
 	SECTION("switching notes keeps both versions")
 	{
-		const QString other = a.app->createNote();
+		const std::string other = a.app->createNote();
 		CHECK(a.app->currentNotePath() == other);
-		CHECK(readText(path) == QStringLiteral("theirs\n"));
-		CHECK(readText(a.notes + QStringLiteral("/Untitled (conflicted copy).md")) == QStringLiteral("mine\n"));
+		CHECK(readText(path) == "theirs\n");
+		CHECK(readText(a.notes + "/Untitled (conflicted copy).md") == "mine\n");
 	}
 }
 
@@ -156,32 +138,32 @@ TEST_CASE("Renaming and deleting the open note", "[app]")
 {
 	App a;
 	a.app->chooseNotesDirectory(a.notes);
-	const QString path = a.app->createNote();
-	a.type(QStringLiteral("content"));
-	REQUIRE(a.app->rename(path, QStringLiteral("Ideas")));
-	CHECK(a.app->currentNoteName() == QStringLiteral("Ideas"));
-	CHECK(readText(a.notes + QStringLiteral("/Ideas.md")) == QStringLiteral("content\n"));
-	CHECK_FALSE(QFile::exists(path));
-	CHECK_FALSE(a.app->rename(a.app->currentNotePath(), QStringLiteral("Welcome")));
+	const std::string path = a.app->createNote();
+	a.type("content");
+	REQUIRE(a.app->rename(path, "Ideas"));
+	CHECK(a.app->currentNoteName() == "Ideas");
+	CHECK(readText(a.notes + "/Ideas.md") == "content\n");
+	CHECK_FALSE(paths::exists(path));
+	CHECK_FALSE(a.app->rename(a.app->currentNotePath(), "Welcome"));
 	REQUIRE(a.app->remove(a.app->currentNotePath()));
-	CHECK_FALSE(QFile::exists(a.notes + QStringLiteral("/Ideas.md")));
-	CHECK(a.app->currentNoteName() == QStringLiteral("Welcome"));
+	CHECK_FALSE(paths::exists(a.notes + "/Ideas.md"));
+	CHECK(a.app->currentNoteName() == "Welcome");
 }
 
 TEST_CASE("Search filters notes by file name", "[app]")
 {
 	App a;
 	a.app->chooseNotesDirectory(a.notes);
-	const QString folder = a.app->createFolder();
-	a.app->rename(folder, QStringLiteral("Projects"));
-	a.app->createNote(a.notes + QStringLiteral("/Projects"));
-	a.app->rename(a.app->currentNotePath(), QStringLiteral("Simple Note plan"));
+	const std::string folder = a.app->createFolder();
+	a.app->rename(folder, "Projects");
+	a.app->createNote(a.notes + "/Projects");
+	a.app->rename(a.app->currentNotePath(), "Simple Note plan");
 	NoteTreeModel *model = a.app->notes();
-	model->setFilter(QStringLiteral("plan"));
+	model->setFilter("plan");
 	REQUIRE(model->rowCount() == 1);
-	CHECK(model->data(model->index(0), NoteTreeModel::kNameRole).toString() == QStringLiteral("Simple Note plan"));
-	CHECK(model->data(model->index(0), NoteTreeModel::kSubtitleRole).toString() == QStringLiteral("Projects"));
-	model->setFilter(QString());
+	CHECK(model->rows()[0].name == "Simple Note plan");
+	CHECK(model->rows()[0].subtitle == "Projects");
+	model->setFilter({});
 	CHECK(model->rowCount() >= 2);
 }
 
@@ -189,42 +171,42 @@ TEST_CASE("A file from elsewhere is edited in place", "[app]")
 {
 	App a;
 	a.app->chooseNotesDirectory(a.notes);
-	const QString outside = a.dir.filePath(QStringLiteral("elsewhere"));
-	REQUIRE(QDir().mkpath(outside));
-	const QString file = outside + QStringLiteral("/Readme.md");
-	writeText(file, QStringLiteral("# Readme\n"));
-	REQUIRE(a.app->importNote(QUrl::fromLocalFile(file).toString()));
+	const std::string outside = a.dir.filePath("elsewhere");
+	REQUIRE(std::filesystem::create_directories(outside));
+	const std::string file = outside + "/Readme.md";
+	writeText(file, "# Readme\n");
+	REQUIRE(a.app->importNote(paths::toFileUrl(file)));
 	CHECK(a.app->currentNotePath() == file);
 	CHECK(a.app->currentNoteExternal());
-	CHECK(a.settings.externalNotes() == QStringList{file});
-	CHECK_FALSE(QFile::exists(a.notes + QStringLiteral("/Readme.md")));
+	CHECK(a.settings.externalNotes() == std::vector<std::string>{file});
+	CHECK_FALSE(paths::exists(a.notes + "/Readme.md"));
 	NoteTreeModel *model = a.app->notes();
 	const int row = model->rowOf(file);
 	REQUIRE(row == model->rowCount() - 1);
-	CHECK(model->rowOf(a.notes + QStringLiteral("/Welcome.md")) < row);
-	CHECK(model->data(model->index(row), NoteTreeModel::kExternalRole).toBool());
-	CHECK(model->data(model->index(row), NoteTreeModel::kSectionRole).toString() == QStringLiteral("external"));
+	CHECK(model->rowOf(a.notes + "/Welcome.md") < row);
+	CHECK(model->rows()[static_cast<std::size_t>(row)].external);
+	CHECK(model->rows()[static_cast<std::size_t>(row)].section == NoteTreeModel::Section::External);
 	CHECK(model->hasSections());
-	a.type(QStringLiteral(" text"));
+	a.type(" text");
 	REQUIRE(waitFor([&] { return a.app->saveState() == AppController::SaveState::Saved; }));
-	CHECK(readText(file) == QStringLiteral("# Readme text\n"));
+	CHECK(readText(file) == "# Readme text\n");
 
 	SECTION("renaming keeps it in its folder")
 	{
-		REQUIRE(a.app->rename(file, QStringLiteral("Guide")));
-		const QString renamed = outside + QStringLiteral("/Guide.md");
+		REQUIRE(a.app->rename(file, "Guide"));
+		const std::string renamed = outside + "/Guide.md";
 		CHECK(a.app->currentNotePath() == renamed);
-		CHECK(QFile::exists(renamed));
-		CHECK(a.settings.externalNotes() == QStringList{renamed});
+		CHECK(paths::exists(renamed));
+		CHECK(a.settings.externalNotes() == std::vector<std::string>{renamed});
 		CHECK_FALSE(a.app->move(renamed, a.notes));
 	}
 	SECTION("removing it from the list keeps the file")
 	{
 		REQUIRE(a.app->remove(file));
-		CHECK(QFile::exists(file));
+		CHECK(paths::exists(file));
 		CHECK(model->rowOf(file) == -1);
-		CHECK(a.settings.externalNotes().isEmpty());
-		CHECK(a.app->currentNoteName() == QStringLiteral("Welcome"));
+		CHECK(a.settings.externalNotes().empty());
+		CHECK(a.app->currentNoteName() == "Welcome");
 	}
 	SECTION("it is remembered")
 	{
@@ -240,15 +222,15 @@ TEST_CASE("Importing a note from the notes folder just opens it", "[app]")
 {
 	App a;
 	a.app->chooseNotesDirectory(a.notes);
-	const QString path = a.app->createNote();
-	a.app->openNote(a.notes + QStringLiteral("/Welcome.md"));
+	const std::string path = a.app->createNote();
+	a.app->openNote(a.notes + "/Welcome.md");
 	REQUIRE(a.app->importNote(path));
 	CHECK(a.app->currentNotePath() == path);
 	CHECK_FALSE(a.app->currentNoteExternal());
-	CHECK(a.settings.externalNotes().isEmpty());
-	CHECK_FALSE(a.app->importNote(a.dir.filePath(QStringLiteral("missing.md"))));
-	const QString other = a.dir.filePath(QStringLiteral("image.png"));
-	writeText(other, QStringLiteral("x"));
+	CHECK(a.settings.externalNotes().empty());
+	CHECK_FALSE(a.app->importNote(a.dir.filePath("missing.md")));
+	const std::string other = a.dir.filePath("image.png");
+	writeText(other, "x");
 	CHECK_FALSE(a.app->importNote(other));
 }
 
@@ -256,11 +238,11 @@ TEST_CASE("Pinned notes are listed first", "[app]")
 {
 	App a;
 	a.app->chooseNotesDirectory(a.notes);
-	const QString folder = a.app->createFolder();
-	REQUIRE(a.app->rename(folder, QStringLiteral("Projects")));
-	const QString projects = a.notes + QStringLiteral("/Projects");
+	const std::string folder = a.app->createFolder();
+	REQUIRE(a.app->rename(folder, "Projects"));
+	const std::string projects = a.notes + "/Projects";
 	a.app->createNote(projects);
-	const QString note = a.app->currentNotePath();
+	const std::string note = a.app->currentNotePath();
 	a.app->setPinned(projects, true);
 	CHECK_FALSE(a.app->isPinned(projects));
 	NoteTreeModel *model = a.app->notes();
@@ -268,11 +250,11 @@ TEST_CASE("Pinned notes are listed first", "[app]")
 	CHECK(model->rowOf(note) == -1);
 	a.app->togglePinned(note);
 	CHECK(a.app->currentNotePinned());
-	CHECK(a.settings.pinnedNotes() == QStringList{note});
+	CHECK(a.settings.pinnedNotes() == std::vector<std::string>{note});
 	REQUIRE(model->rowOf(note) == 0);
-	CHECK(model->data(model->index(0), NoteTreeModel::kPinnedRole).toBool());
-	CHECK(model->data(model->index(0), NoteTreeModel::kSectionRole).toString() == QStringLiteral("pinned"));
-	CHECK(model->data(model->index(0), NoteTreeModel::kSubtitleRole).toString() == QStringLiteral("Projects"));
+	CHECK(model->rows()[0].pinned);
+	CHECK(model->rows()[0].section == NoteTreeModel::Section::Pinned);
+	CHECK(model->rows()[0].subtitle == "Projects");
 	CHECK(model->firstNote() == note);
 
 	// listed once, not again in the expanded folder
@@ -280,14 +262,14 @@ TEST_CASE("Pinned notes are listed first", "[app]")
 	int count = 0;
 	for (int i = 0; i < model->rowCount(); ++i)
 	{
-		count += model->data(model->index(i), NoteTreeModel::kPathRole).toString() == note ? 1 : 0;
+		count += model->rows()[static_cast<std::size_t>(i)].path == note ? 1 : 0;
 	}
 	CHECK(count == 1);
 
 	SECTION("renaming the folder keeps the pin")
 	{
-		REQUIRE(a.app->rename(projects, QStringLiteral("Work")));
-		const QString moved = a.notes + QStringLiteral("/Work/Untitled.md");
+		REQUIRE(a.app->rename(projects, "Work"));
+		const std::string moved = a.notes + "/Work/Untitled.md";
 		CHECK(a.app->isPinned(moved));
 		CHECK(model->rowOf(moved) == 0);
 	}
@@ -295,14 +277,14 @@ TEST_CASE("Pinned notes are listed first", "[app]")
 	{
 		a.app->togglePinned(note);
 		CHECK_FALSE(a.app->currentNotePinned());
-		CHECK(a.settings.pinnedNotes().isEmpty());
+		CHECK(a.settings.pinnedNotes().empty());
 		CHECK(model->rowOf(note) > model->rowOf(projects));
 		CHECK_FALSE(model->hasSections());
 	}
 	SECTION("deleting drops the pin")
 	{
 		REQUIRE(a.app->remove(note));
-		CHECK(a.settings.pinnedNotes().isEmpty());
+		CHECK(a.settings.pinnedNotes().empty());
 	}
 }
 
@@ -310,35 +292,35 @@ TEST_CASE("Pinned notes keep a custom order", "[app]")
 {
 	App a;
 	a.app->chooseNotesDirectory(a.notes);
-	QStringList paths;
+	std::vector<std::string> created;
 	for (int i = 0; i < 3; ++i)
 	{
-		paths << a.app->createNote();
-		a.app->togglePinned(paths.last());
+		created.push_back(a.app->createNote());
+		a.app->togglePinned(created.back());
 	}
 	NoteTreeModel *model = a.app->notes();
 	CHECK(model->pinnedCount() == 3);
-	a.app->movePinned(paths[0], 2);
-	CHECK(model->visiblePinned() == QStringList{paths[1], paths[2], paths[0]});
-	CHECK(model->rowOf(paths[0]) == 2);
-	CHECK(a.settings.pinnedNotes() == QStringList{paths[1], paths[2], paths[0]});
-	a.app->movePinned(paths[0], 5); // out of range, nothing happens
-	a.app->movePinned(a.notes + QStringLiteral("/Welcome.md"), 0); // not pinned
-	CHECK(model->visiblePinned() == QStringList{paths[1], paths[2], paths[0]});
-	model->setFilter(QStringLiteral("Untitled"));
+	a.app->movePinned(created[0], 2);
+	CHECK(model->visiblePinned() == std::vector<std::string>{created[1], created[2], created[0]});
+	CHECK(model->rowOf(created[0]) == 2);
+	CHECK(a.settings.pinnedNotes() == std::vector<std::string>{created[1], created[2], created[0]});
+	a.app->movePinned(created[0], 5); // out of range, nothing happens
+	a.app->movePinned(a.notes + "/Welcome.md", 0); // not pinned
+	CHECK(model->visiblePinned() == std::vector<std::string>{created[1], created[2], created[0]});
+	model->setFilter("Untitled");
 	CHECK(model->pinnedCount() == 0);
 }
 
 TEST_CASE("The interface scale is stored and kept in range", "[app]")
 {
-	QTemporaryDir dir;
-	const QString ini = dir.filePath(QStringLiteral("settings.ini"));
+	TemporaryFolder dir;
+	const std::string ini = dir.filePath("settings.ini");
 	{
-		Settings settings(ini, nullptr);
+		Settings settings(ini);
 		CHECK(settings.uiScale() == 1.0);
 		settings.setUiScale(1.25);
 	}
-	Settings settings(ini, nullptr);
+	Settings settings(ini);
 	CHECK(settings.uiScale() == 1.25);
 	settings.setUiScale(5.0);
 	CHECK(settings.uiScale() == 2.0);

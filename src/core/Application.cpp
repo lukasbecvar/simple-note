@@ -1,148 +1,173 @@
 #include "core/Application.h"
+#include "base/Log.h"
 #include "core/AppController.h"
+#include "platform/Paths.h"
+#include "platform/SdlHost.h"
 #include "settings/Settings.h"
-#include <QCommandLineParser>
-#include <QDir>
-#include <QFileInfo>
-#include <QFont>
-#include <QGuiApplication>
-#include <QIcon>
-#include <QProcess>
-#include <QQmlApplicationEngine>
-#include <QQmlContext>
-#include <QQuickStyle>
-#include <QQuickWindow>
-#include <QTimer>
+#include "ui/HeadlessHost.h"
+#include "ui/MainWindow.h"
+#include <iostream>
 #include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#ifdef _WIN32
+#include "notes/NoteFile.h"
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace sn
 {
-	void Application::registerQmlTypes(AppController *controller, Settings *settings)
-	{
-		qmlRegisterSingletonInstance("SimpleNote.Core", 1, 0, "App", controller);
-		qmlRegisterSingletonInstance("SimpleNote.Core", 1, 0, "Editor", controller->editor());
-		qmlRegisterSingletonInstance("SimpleNote.Core", 1, 0, "AppSettings", settings);
-		qmlRegisterUncreatableType<NoteTreeModel>("SimpleNote.Core", 1, 0, "NoteTreeModel", QStringLiteral("Use App.notes"));
-	}
-
 	namespace
 	{
-		QString configFileArgument(int argc, char *argv[])
+		constexpr const char *kHelp = R"(Usage: simple-note [options] [file...]
+Minimalist Markdown notes
+
+Options:
+  -h, --help           Show this help.
+  -v, --version        Show the version.
+  --config <file>      Settings file to use.
+  --notes-dir <dir>    Notes folder to use.
+  --open <note>        Note to open.
+  --screenshot <file>  Save a screenshot of the window and quit.
+
+Arguments:
+  file                 Markdown or text files to open, they are edited in place.
+)";
+
+		struct Options
 		{
-			const QByteArray option("--config");
+			std::string config;
+			std::string notesFolder;
+			std::string note;
+			std::string screenshot;
+			std::vector<std::string> files;
+			bool help = false;
+			bool version = false;
+			std::string error;
+		};
+
+		std::vector<std::string> arguments([[maybe_unused]] int argc, [[maybe_unused]] char *argv[])
+		{
+			std::vector<std::string> result;
+#ifdef _WIN32
+			// the narrow arguments cannot hold every file name
+			int count = 0;
+			LPWSTR *wide = CommandLineToArgvW(GetCommandLineW(), &count);
+			for (int i = 1; i < count; ++i)
+			{
+				result.push_back(notes::pathToUtf8(std::filesystem::path(wide[i])));
+			}
+			LocalFree(wide);
+#else
 			for (int i = 1; i < argc; ++i)
 			{
-				const QByteArray arg(argv[i]);
-				if (arg == option && i + 1 < argc)
-				{
-					return QString::fromLocal8Bit(argv[i + 1]);
-				}
-				if (arg.startsWith(option + '='))
-				{
-					return QString::fromLocal8Bit(arg.mid(option.size() + 1));
-				}
+				result.emplace_back(argv[i]);
 			}
-			return {};
+#endif
+			return result;
 		}
 
-		void applyUiScale(int argc, char *argv[])
+		Options parse(const std::vector<std::string> &arguments)
 		{
-			const QString config = configFileArgument(argc, argv);
-			const double scale = config.isEmpty() ? Settings().uiScale() : Settings(config, nullptr).uiScale();
-			if (qFuzzyCompare(scale, 1.0))
+			Options options;
+			bool onlyFiles = false;
+			for (std::size_t i = 0; i < arguments.size(); ++i)
 			{
-				return;
+				const std::string &argument = arguments[i];
+				if (onlyFiles || !argument.starts_with('-') || argument == "-")
+				{
+					options.files.push_back(argument);
+					continue;
+				}
+				if (argument == "--")
+				{
+					onlyFiles = true;
+					continue;
+				}
+				const std::size_t equals = argument.find('=');
+				const std::string name = argument.substr(0, equals);
+				options.help = options.help || name == "-h" || name == "--help";
+				options.version = options.version || name == "-v" || name == "--version";
+				if (options.help || options.version)
+				{
+					continue;
+				}
+				std::string *value = name == "--config" ? &options.config : name == "--notes-dir" ? &options.notesFolder : name == "--open" ? &options.note : name == "--screenshot" ? &options.screenshot : nullptr;
+				if (!value)
+				{
+					options.error = "unknown option " + name;
+					return options;
+				}
+				if (equals != std::string::npos)
+				{
+					*value = argument.substr(equals + 1);
+				}
+				else if (i + 1 < arguments.size())
+				{
+					*value = arguments[++i];
+				}
+				else
+				{
+					options.error = name + " needs a value";
+					return options;
+				}
 			}
-			bool ok = false;
-			const double inherited = qEnvironmentVariable("QT_SCALE_FACTOR").toDouble(&ok);
-			const double factor = ok && inherited > 0.0 ? inherited * scale : scale;
-			qputenv("QT_SCALE_FACTOR", QByteArray::number(factor));
+			return options;
 		}
 
-		void restart()
+		int saveScreenshot(AppController &controller, const std::string &file)
 		{
-			const QString appImage = qEnvironmentVariable("APPIMAGE");
-			const QString program = appImage.isEmpty() ? QCoreApplication::applicationFilePath() : appImage;
-			if (!QProcess::startDetached(program, QCoreApplication::arguments().mid(1)))
+			ui::HeadlessHost host;
+			ui::MainWindow window(host, controller);
+			const auto scale = static_cast<float>(controller.settings()->uiScale());
+			window.resize(static_cast<int>(1120 * scale), static_cast<int>(740 * scale), scale);
+			EventLoop::instance().processFor(100);
+			if (!window.render().savePng(file))
 			{
-				qWarning("Could not restart %s", qPrintable(program));
+				log::warn("app", "cannot save the screenshot to " + file);
+				return 1;
 			}
+			log::info("app", "screenshot saved to " + file);
+			return 0;
 		}
 	}
 
 	int Application::run(int argc, char *argv[])
 	{
-		QGuiApplication::setOrganizationName(QStringLiteral("SimpleNote"));
-		QGuiApplication::setApplicationName(QStringLiteral("SimpleNote"));
-		applyUiScale(argc, argv);
-		QGuiApplication::setHighDpiScaleFactorRoundingPolicy(Qt::HighDpiScaleFactorRoundingPolicy::PassThrough);
-		QGuiApplication app(argc, argv);
-		QGuiApplication::setApplicationDisplayName(QStringLiteral("Simple Note"));
-		QGuiApplication::setApplicationVersion(QStringLiteral(SIMPLENOTE_VERSION));
-		QGuiApplication::setDesktopFileName(QStringLiteral("simple-note"));
-		QGuiApplication::setWindowIcon(QIcon(QStringLiteral(":/icons/simple-note.png")));
-		QQuickStyle::setStyle(QStringLiteral("Basic"));
-		QCommandLineParser parser;
-		parser.setApplicationDescription(QStringLiteral("Minimalist Markdown notes"));
-		parser.addHelpOption();
-		parser.addVersionOption();
-		const QCommandLineOption configOption(QStringLiteral("config"), QStringLiteral("Settings file to use."), QStringLiteral("file"));
-		const QCommandLineOption notesOption(QStringLiteral("notes-dir"), QStringLiteral("Notes folder to use."), QStringLiteral("dir"));
-		const QCommandLineOption openOption(QStringLiteral("open"), QStringLiteral("Note to open."), QStringLiteral("note"));
-		const QCommandLineOption screenshotOption(QStringLiteral("screenshot"), QStringLiteral("Save a screenshot of the window and quit."), QStringLiteral("file"));
-		parser.addOptions({configOption, notesOption, openOption, screenshotOption});
-		parser.addPositionalArgument(QStringLiteral("files"), QStringLiteral("Markdown or text files to open, they are edited in place."), QStringLiteral("[file...]"));
-		parser.process(app);
+		const Options options = parse(arguments(argc, argv));
+		if (!options.error.empty())
+		{
+			std::cerr << "simple-note: " << options.error << "\n" << kHelp;
+			return 2;
+		}
+		if (options.help || options.version)
+		{
+			std::cout << (options.help ? kHelp : "Simple Note " SIMPLENOTE_VERSION "\n");
+			return 0;
+		}
 
-		std::unique_ptr<Settings> const settings = parser.isSet(configOption) ? std::make_unique<Settings>(parser.value(configOption), nullptr) : std::make_unique<Settings>();
+		const auto settings = options.config.empty() ? std::make_unique<Settings>() : std::make_unique<Settings>(options.config);
 		AppController controller(settings.get());
-		if (parser.isSet(notesOption))
+		if (!options.notesFolder.empty())
 		{
-			controller.chooseNotesDirectory(parser.value(notesOption));
+			controller.chooseNotesDirectory(options.notesFolder);
 		}
-		if (parser.isSet(openOption))
+		if (!options.note.empty())
 		{
-			controller.openNote(QDir(controller.notesDirectory()).absoluteFilePath(parser.value(openOption)));
+			controller.openNote(paths::join(controller.notesDirectory(), options.note));
 		}
-		for (const QString &file : parser.positionalArguments())
+		for (const std::string &file : options.files)
 		{
-			controller.importNote(QFileInfo(file).absoluteFilePath());
+			controller.importNote(paths::clean(file));
 		}
-
-		QObject::connect(&app, &QGuiApplication::aboutToQuit, &controller, &AppController::shutdown);
-		registerQmlTypes(&controller, settings.get());
-		QQmlApplicationEngine engine;
-		QObject::connect(&engine, &QQmlApplicationEngine::objectCreationFailed, &app, [] { QCoreApplication::exit(1); }, Qt::QueuedConnection);
-		engine.loadFromModule("SimpleNote", "Main");
-		if (engine.rootObjects().isEmpty())
+		if (!options.screenshot.empty())
 		{
-			return 1;
+			return saveScreenshot(controller, options.screenshot);
 		}
-
-		if (parser.isSet(screenshotOption))
-		{
-			const QString file = parser.value(screenshotOption);
-			auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
-			QTimer::singleShot(1500, &app,
-				[window, file]
-				{
-					if (window && window->grabWindow().save(file))
-					{
-						qInfo("Screenshot saved to %s", qPrintable(file));
-					}
-					else
-					{
-						qWarning("Could not save the screenshot");
-					}
-					QCoreApplication::quit();
-				}
-			);
-		}
-		const int result = app.exec();
-		if (result == 0 && controller.restartRequested())
-		{
-			restart();
-		}
-		return result;
+		SdlHost host(controller);
+		return host.run();
 	}
 }

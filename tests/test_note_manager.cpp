@@ -1,6 +1,6 @@
 // note manager: scanning, creating, renaming, moving and deleting notes
+#include "TemporaryFolder.h"
 #include "notes/NoteManager.h"
-#include <QTemporaryDir>
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
 
@@ -9,9 +9,9 @@ namespace fs = std::filesystem;
 
 namespace
 {
-	fs::path tempRoot(QTemporaryDir &dir)
+	fs::path tempRoot(sn::TemporaryFolder &dir)
 	{
-		return pathFromUtf8(dir.path().toStdString());
+		return pathFromUtf8(dir.path());
 	}
 
 	void touch(const fs::path &p, const std::string &content = "")
@@ -44,7 +44,7 @@ namespace
 
 TEST_CASE("Scan lists folders first and only notes (.md, .txt)", "[notes]")
 {
-	QTemporaryDir dir;
+	sn::TemporaryFolder dir;
 	const fs::path root = tempRoot(dir);
 	touch(root / "b.md");
 	touch(root / "A.md");
@@ -69,7 +69,7 @@ TEST_CASE("Scan lists folders first and only notes (.md, .txt)", "[notes]")
 
 TEST_CASE("New notes get unique default names", "[notes]")
 {
-	QTemporaryDir dir;
+	sn::TemporaryFolder dir;
 	NoteManager manager(tempRoot(dir));
 	CHECK(newNote(manager).filename() == "Untitled.md");
 	CHECK(newNote(manager).filename() == "Untitled 2.md");
@@ -80,7 +80,7 @@ TEST_CASE("New notes get unique default names", "[notes]")
 
 TEST_CASE("Renaming notes and folders", "[notes]")
 {
-	QTemporaryDir dir;
+	sn::TemporaryFolder dir;
 	const fs::path root = tempRoot(dir);
 	NoteManager manager(root);
 	const fs::path note = newNote(manager, "Untitled", "text");
@@ -105,7 +105,7 @@ TEST_CASE("Renaming notes and folders", "[notes]")
 
 TEST_CASE("Deleting never touches non-note files", "[notes]")
 {
-	QTemporaryDir dir;
+	sn::TemporaryFolder dir;
 	const fs::path root = tempRoot(dir);
 	touch(root / "keep.pdf");
 	touch(root / "Only notes" / "a.md");
@@ -126,7 +126,7 @@ TEST_CASE("Deleting never touches non-note files", "[notes]")
 
 TEST_CASE("Paths outside the notes folder are rejected", "[notes]")
 {
-	QTemporaryDir dir;
+	sn::TemporaryFolder dir;
 	const fs::path root = tempRoot(dir) / "notes";
 	fs::create_directories(root);
 	touch(tempRoot(dir) / "outside.md");
@@ -142,7 +142,7 @@ TEST_CASE("Paths outside the notes folder are rejected", "[notes]")
 
 TEST_CASE("Moving notes between folders", "[notes]")
 {
-	QTemporaryDir dir;
+	sn::TemporaryFolder dir;
 	const fs::path root = tempRoot(dir);
 	NoteManager manager(root);
 	const fs::path note = newNote(manager, "Plan");
@@ -154,7 +154,7 @@ TEST_CASE("Moving notes between folders", "[notes]")
 
 TEST_CASE("Plain text notes keep their type, and a typed extension changes it", "[notes]")
 {
-	QTemporaryDir dir;
+	sn::TemporaryFolder dir;
 	const fs::path root = tempRoot(dir);
 	NoteManager manager(root);
 	const fs::path txt = newNote(manager, "Untitled", "hello", ".txt");

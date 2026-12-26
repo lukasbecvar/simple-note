@@ -1,8 +1,5 @@
 #include "core/Application.h"
-#include <QtQml/qqmlextensionplugin.h>
-
-// qml module linked statically
-Q_IMPORT_QML_PLUGIN(SimpleNotePlugin)
+#include <SDL3/SDL_main.h>
 
 int main(int argc, char *argv[])
 {

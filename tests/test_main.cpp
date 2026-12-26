@@ -1,23 +1,16 @@
-// catch2 entry point with a qt application for the tests
-#include <QGuiApplication>
+// catch2 entry point, keeps the tests away from the user's files
+#include "TemporaryFolder.h"
 #include <catch2/catch_session.hpp>
-
-#ifdef ENABLE_UI_TESTS
-#include <QtQml/qqmlextensionplugin.h>
-Q_IMPORT_QML_PLUGIN(SimpleNotePlugin)
-#include <QQuickStyle>
-#endif
+#include <cstdlib>
 
 int main(int argc, char *argv[])
 {
-	if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
-	{
-		qputenv("QT_QPA_PLATFORM", "offscreen");
-	}
-	QGuiApplication const app(argc, argv);
-#ifdef ENABLE_UI_TESTS
-	QQuickStyle::setStyle(QStringLiteral("Basic"));
+	const sn::TemporaryFolder home;
+#ifndef _WIN32
+	// settings and the trash go to a temporary home
+	setenv("HOME", home.path().c_str(), 1);
+	unsetenv("XDG_DATA_HOME");
+	unsetenv("XDG_CONFIG_HOME");
 #endif
-	QCoreApplication::setOrganizationName(QStringLiteral("SimpleNoteTests"));
 	return Catch::Session().run(argc, argv);
 }

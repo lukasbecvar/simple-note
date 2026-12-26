@@ -13,9 +13,6 @@ on:
 permissions:
   contents: write
 
-env:
-  QT_VERSION: "6.8.3"
-
 jobs:
   package:
     name: Build Windows ZIP
@@ -34,12 +31,6 @@ jobs:
           VERSION="${VERSION#v}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - uses: ilammy/msvc-dev-cmd@v1
-      - name: Install Qt
-        uses: jurplel/install-qt-action@v4
-        with:
-          version: ${{ env.QT_VERSION }}
-          arch: win64_msvc2022_64
-          cache: true
       - name: Configure
         shell: pwsh
         env:
@@ -58,7 +49,6 @@ jobs:
           $dist = "dist/SimpleNote"
           New-Item -ItemType Directory -Force -Path $dist | Out-Null
           Copy-Item build/windows-release/Release/simple-note.exe $dist/
-          windeployqt --release --qmldir ui --no-translations --no-opengl-sw "$dist/simple-note.exe"
           # Visual C++ runtime, so no separate installer is needed.
           Copy-Item "$env:VCToolsRedistDir\x64\Microsoft.VC143.CRT\*.dll" $dist/
           $zip = "dist/SimpleNote-$env:VERSION-windows-x86_64.zip"
