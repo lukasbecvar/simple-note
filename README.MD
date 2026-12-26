@@ -72,6 +72,7 @@ Common options:
 ./package.sh --docker -p RPM            # Fedora image       -> dist/simple-note-<version>-1.x86_64.rpm
 ./package.sh --docker --version 1.0.0   # both
 ```
+The packages are built for the architecture of the machine.
 The packages use the distribution's SDL3, FreeType, HarfBuzz and Fontconfig.
 ### Windows
 From a Developer PowerShell with Visual Studio 2022, all libraries are downloaded and linked statically:
@@ -113,16 +114,17 @@ The interface is drawn into a bitmap and reaches the system through the small `u
 path open for another front end.
 
 ## Releases
-Creating a GitHub release (e.g. tag `v1.0.0`) runs four workflows, each of which builds, tests and attaches
-its file and a `.sha256` checksum to the release. They can also be started by hand (workflow dispatch)
+Creating a GitHub release (e.g. tag `v1.0.0`) runs five workflows, each of which builds, tests and attaches
+its files and their `.sha256` checksums to the release. The Linux ones run for x86_64 and ARM (aarch64). They can also be started by hand (workflow dispatch)
 and then only upload the files as workflow artifacts.
 | Workflow | Output |
 |---|---|
 | `distribute-release-debian.yml` | `.deb` (Ubuntu 26.04, via `package.sh`) |
 | `distribute-release-fedora.yml` | `.rpm` (Fedora, via `package.sh`) |
+| `distribute-release-linux.yml` | Single executable without installation, needs glibc 2.35+, FreeType, HarfBuzz and Fontconfig |
 | `distribute-release-appimage.yml` | AppImage (built only here, never locally) |
 | `distribute-release-windows.yml` | ZIP with the application and the Visual C++ runtime |
-`tests.yml` builds and tests every push on Linux (`./build.sh --docker --werror`) and Windows.
+`tests.yml` builds and tests every push on Linux x86_64 and ARM (`./build.sh --docker --werror`) and Windows.
 
 ## License
 To be decided.

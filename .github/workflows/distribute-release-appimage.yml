@@ -15,8 +15,16 @@ permissions:
 
 jobs:
   package:
-    name: Build AppImage
-    runs-on: ubuntu-22.04
+    name: Build AppImage (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -56,7 +64,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
-          curl -fsSL -o linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          curl -fsSL -o linuxdeploy https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-${{ matrix.arch }}.AppImage
           chmod +x linuxdeploy
           export PATH="$PWD:$PATH"
           APPDIR="$PWD/build/AppDir"
@@ -70,14 +78,14 @@ jobs:
             --icon-file "$APPDIR/usr/share/icons/hicolor/256x256/apps/simple-note.png" \
             --output appimage
           for f in Simple_Note-*.AppImage; do
-            mv "$f" "SimpleNote-${VERSION}-linux-x86_64.AppImage"
+            mv "$f" "SimpleNote-${VERSION}-linux-${{ matrix.arch }}.AppImage"
           done
           for f in *.AppImage; do sha256sum "$f" > "$f.sha256"; done
           ls -la
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@v4
         with:
-          name: simple-note-appimage
+          name: simple-note-appimage-${{ matrix.arch }}
           path: |
             dist/*.AppImage
             dist/*.AppImage.sha256

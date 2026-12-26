@@ -15,8 +15,16 @@ permissions:
 
 jobs:
   package:
-    name: Build Fedora RPM package
-    runs-on: ubuntu-24.04
+    name: Build Fedora RPM package (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -42,7 +50,7 @@ jobs:
       - name: Upload RPM artifact
         uses: actions/upload-artifact@v4
         with:
-          name: simple-note-rpm
+          name: simple-note-rpm-${{ matrix.arch }}
           path: |
             dist/*.rpm
             dist/*.rpm.sha256

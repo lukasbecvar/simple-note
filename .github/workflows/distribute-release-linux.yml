@@ -1,0 +1,91 @@
+name: Distribute release linux binary
+
+on:
+  release:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Package version (e.g. 1.0.0). Defaults to tag name."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    name: Build Linux binary (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          VERSION="${{ inputs.version }}"
+          if [ -z "$VERSION" ]; then
+            VERSION="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${VERSION#v}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-12 ninja-build pkg-config file fonts-dejavu-core \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev \
+            libwayland-dev libxkbcommon-dev libegl1-mesa-dev libgles2-mesa-dev libdrm-dev libgbm-dev libdbus-1-dev
+      - name: Configure
+        env:
+          CC: gcc-12
+          CXX: g++-12
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_EXE_LINKER_FLAGS="-static-libstdc++ -static-libgcc" \
+            -DSIMPLENOTE_VERSION="${{ steps.version.outputs.version }}"
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Package (binary)
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          BINARY="SimpleNote-${VERSION}-linux-${{ matrix.arch }}"
+          install -s -m 755 build/src/simple-note "dist/$BINARY"
+          cd dist
+          file "$BINARY"
+          # only libraries every desktop has
+          readelf -d "$BINARY" | grep NEEDED
+          "./$BINARY" --version
+          "./$BINARY" --config "$RUNNER_TEMP/s.ini" --notes-dir "$RUNNER_TEMP/notes" --screenshot "$RUNNER_TEMP/shot.png"
+          sha256sum "$BINARY" > "$BINARY.sha256"
+          ls -la
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: simple-note-linux-${{ matrix.arch }}
+          path: |
+            dist/SimpleNote-*
+          if-no-files-found: error
+      - name: Attach binary to release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name }}
+          files: |
+            dist/SimpleNote-*
